@@ -105,6 +105,8 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
+#[cfg(windows)]
+mod counts;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
