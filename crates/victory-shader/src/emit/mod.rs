@@ -302,6 +302,13 @@ pub fn bvh_no_hit() -> bool {
     })
 }
 
+/// Whether ray-tracing node tests miss every node (`VICTORY_BVH_MISS=1`, never
+/// with `VICTORY_BVH_BUILDER=1`). Part of the translation: the shader cache
+/// keys on it (`victory-gpu`'s does).
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
 /// Pure decision for [`bvh_no_hit`], for testing.
 pub(crate) fn bvh_no_hit_for(
     no_hit_env: Option<&std::ffi::OsStr>,
@@ -408,6 +415,10 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
         });
     parsed.map_or(unset, |n| n & all)
 }
+
+/// Every `VICTORY_*` switch the translator's source names, comma-separated
+/// (`build.rs`): for a cache key to be checked against.
+pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
 
 /// Everything a translation depends on besides the container: the
 /// translator's own source (hashed at build time), the value of every

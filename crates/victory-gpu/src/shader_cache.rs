@@ -39,6 +39,39 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The translator's switches whose values join the cache key as they are,
+/// set or not ([`build`]). A switch the translator reads that changes what
+/// it makes belongs here, or in the key some other way (the test
+/// `every_translator_switch_is_keyed`).
+const KEYED: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_DEFRAG",
+];
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -60,33 +93,11 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
+        // So are the switches that pick the form of a program ([`KEYED`]):
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WATER_VOLUME_PORTALS",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_WRITE_ONLY_OK",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_BVH_MISS",
-            "VICTORY_NAN_SCRUB",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-            "VICTORY_LDS_BOUNDS_EXEMPT",
-        ] {
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -116,6 +127,13 @@ fn build() -> [u8; 32] {
         // Keyed only when active so default full-traversal caches stay valid.
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
+        // So is the node test that misses every node (`VICTORY_BVH_MISS=1`), by
+        // whether it is on: `VICTORY_BVH_BUILDER=1` (the F1 menu's ray tracing)
+        // turns it off, and keyed by the switch alone a run with the builder on
+        // was served the misses cached by a run with it off.
+        if victory_shader::emit::bvh_miss() {
+            bytes.extend_from_slice(b"VICTORY_BVH_MISS=1\0");
         }
         bytes
     });
@@ -525,5 +543,53 @@ mod tests {
         );
         assert_eq!(opt_in_on, opt_in_builder_off, "opt-in no-hit shares one key");
         assert_ne!(default_key, opt_in_on, "VICTORY_BVH_NO_HIT=1 must use a distinct key");
+    }
+
+    /// A switch the translator reads either joins the key ([`KEYED`], or
+    /// one of the ways [`build`] keys it otherwise) or does not change what
+    /// it makes. Six were missing: a warm cache served the translations
+    /// made without `VICTORY_HDR_CLAMP=0`, `VICTORY_LOOPS_WAVE=0` and the
+    /// others to a run that set them, and `VICTORY_BVH_BUILDER=1`, which
+    /// turns `VICTORY_BVH_MISS=1` off, was not keyed at all.
+    #[test]
+    fn every_translator_switch_is_keyed() {
+        // Keyed by what they decide (`build`, `host_settings`).
+        const OTHERWISE: &[&str] = &[
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_SHADER_OPT",
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_MISS",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_RDNA_FLOAT",
+        ];
+        // Tests, the device the translator's own checks open, the validator
+        // and reports: none changes a translation.
+        const NOT_TRANSLATION: &[&str] = &[
+            "VICTORY_ADAPTER",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DESC_WHY",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_DXIL",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_PC_DXC",
+            "VICTORY_PROBE",
+            "VICTORY_REF_PS",
+            "VICTORY_REF_VS",
+            "VICTORY_REQUIRE_HW_GPU",
+            "VICTORY_SHADER_CENSUS",
+            "VICTORY_SHADER_SOURCE_HASH",
+            "VICTORY_SHADER_SWITCHES",
+            "VICTORY_WARP",
+            "VICTORY_WAVE_WHY",
+        ];
+        let missing: Vec<&str> = victory_shader::emit::SWITCHES
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .filter(|n| !KEYED.contains(n) && !OTHERWISE.contains(n) && !NOT_TRANSLATION.contains(n))
+            .collect();
+        assert!(missing.is_empty(), "translator switches not in the shader cache key: {missing:?}");
     }
 }
