@@ -3777,9 +3777,9 @@ fn joins_asked() -> (usize, usize) {
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> Result<(), Unjoinable> {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        return false;
+        return Err(Unjoinable::Writes);
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -3790,7 +3790,21 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    match blocked_by(&joined, next, false) {
+        None => Ok(()),
+        Some(_) => Err(Unjoinable::Reads),
+    }
+}
+
+/// Why [`joinable`] refused a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unjoinable {
+    /// What is done on the CPU for it writes title memory ([`Step::Copy`],
+    /// [`Step::Run`]).
+    Writes,
+    /// What is done on the CPU for it reads what the parts ahead give their
+    /// shaders, write back or write when they are done.
+    Reads,
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.

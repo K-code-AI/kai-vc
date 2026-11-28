@@ -75,13 +75,17 @@ pub(super) trait Work: Send {
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
-    /// it; or gives it back. Whether it is a submission that was taken.
-    fn take_along(&mut self, next: Self) -> Result<bool, Self>
+    /// it; or gives it back, with why. Whether it is a submission that was
+    /// taken.
+    fn take_along(&mut self, next: Self) -> Result<bool, (Self, Ended)>
     where
         Self: Sized,
     {
-        Err(next)
+        Err((next, Ended::Off))
     }
+    /// Told once for each submission done, or group of them done as one:
+    /// what kept the next of its queue from being taken along.
+    fn ended(_why: Ended) {}
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
     /// A mark taken when an entry that runs is put in the line (by the thread
@@ -106,6 +110,70 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+}
+
+/// What ended a group of parts prepared as one ([`Work::take_along`]): why
+/// the next of its queue was prepared on its own. One for each submission, or
+/// group of them, that was prepared, so the counts add up to the submissions
+/// prepared separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// Nothing of its queue was in the line behind it yet (or only what came
+    /// in after the look at the line began).
+    Nothing,
+    /// The next submission's lists were still being translated.
+    Translating,
+    /// A wait for a memory value that neither memory, nor the flights in the
+    /// air, nor the parts taken along are known to meet.
+    Value,
+    /// A fence wait that is not met, nor signalled by the parts taken along.
+    Fence,
+    /// A present.
+    Present,
+    /// As many parts as `VICTORY_JOIN_PARTS` lets go as one.
+    Parts,
+    /// As many lists as `VICTORY_JOIN_LISTS` lets go as one.
+    Lists,
+    /// The next part copies into title memory on the CPU, or does work there
+    /// that may write it (`crate::host::Unjoinable::Writes`).
+    Writes,
+    /// What is done on the CPU for the next part reads what the parts taken
+    /// along give their shaders or write (`crate::host::Unjoinable::Reads`).
+    Reads,
+    /// Joining is off, its own wait was not met at a present, or something
+    /// else that is never taken along.
+    Off,
+}
+
+impl Ended {
+    const ALL: [Ended; 10] = [
+        Ended::Nothing,
+        Ended::Translating,
+        Ended::Value,
+        Ended::Fence,
+        Ended::Present,
+        Ended::Parts,
+        Ended::Lists,
+        Ended::Writes,
+        Ended::Reads,
+        Ended::Off,
+    ];
+
+    /// For the frame-rate line.
+    fn name(self) -> &'static str {
+        match self {
+            Ended::Nothing => "nothing behind it yet",
+            Ended::Translating => "lists still being translated",
+            Ended::Value => "a memory value not met",
+            Ended::Fence => "a fence not reached",
+            Ended::Present => "a present",
+            Ended::Parts => "the parts' cap",
+            Ended::Lists => "the lists' cap",
+            Ended::Writes => "title memory written on the CPU",
+            Ended::Reads => "a read of what those before write",
+            Ended::Off => "off or other",
+        }
+    }
 }
 
 struct Entry<W> {
@@ -385,6 +453,7 @@ impl<W: Work> Lane<W> {
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let mut ended = Ended::Off;
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
@@ -392,6 +461,7 @@ impl<W: Work> Lane<W> {
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
+                ended = Ended::Nothing;
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
@@ -403,6 +473,7 @@ impl<W: Work> Lane<W> {
                     continue;
                 }
                 state.items.insert(at, next);
+                ended = Ended::Translating;
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -416,13 +487,15 @@ impl<W: Work> Lane<W> {
                         self.lock().raise(queue, later);
                     }
                 }
-                Err(what) => {
+                Err((what, why)) => {
                     self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    ended = why;
                     break;
                 }
             }
         }
         if runs > 0 {
+            W::ended(ended);
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
@@ -554,16 +627,16 @@ impl Work for Job {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
     }
 
-    fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+    fn take_along(&mut self, next: Job) -> Result<bool, (Job, Ended)> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
-            return Err(next);
+            return Err((next, Ended::Off));
         }
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals) = match self {
             Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
-            _ => return Err(next),
+            _ => return Err((next, Ended::Off)),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
@@ -571,7 +644,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
-                    return Err(next);
+                    return Err((next, Ended::Value));
                 }
                 // Met by a flight in the air: on a queue of its own the
                 // submission would wait for it.
@@ -581,17 +654,28 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return Err(next);
+                    return Err((next, Ended::Fence));
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
-                    return Err(next);
+                if count >= most {
+                    return Err((next, Ended::Parts));
+                }
+                if lists.1.len() + runs.len() > most_lists {
+                    return Err((next, Ended::Lists));
+                }
+                match crate::host::joinable(hosts(), &runs) {
+                    Ok(()) => {}
+                    Err(crate::host::Unjoinable::Writes) => return Err((next, Ended::Writes)),
+                    Err(crate::host::Unjoinable::Reads) => return Err((next, Ended::Reads)),
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Present(..) => return Err((next, Ended::Present)),
+            // (Unfolded before it is offered.)
+            Job::Lists(..) => return Err((next, Ended::Translating)),
+            Job::Joined(..) => return Err((next, Ended::Off)),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -599,7 +683,7 @@ impl Work for Job {
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
             other => {
                 *self = other;
-                return Err(next);
+                return Err((next, Ended::Off));
             }
         };
         let run = matches!(next, Job::Run(..));
@@ -615,6 +699,10 @@ impl Work for Job {
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
         Ok(run)
+    }
+
+    fn ended(why: Ended) {
+        ENDED[why as usize].fetch_add(1, Relaxed);
     }
 
     fn go(self, forced: bool) {
@@ -707,6 +795,10 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// Since the last frame-rate line, by [`Ended`]: what ended each submission,
+/// or group of them, that was prepared.
+static ENDED: [AtomicU64; Ended::ALL.len()] = [const { AtomicU64::new(0) }; Ended::ALL.len()];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -964,6 +1056,20 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    let ended: Vec<f64> = ENDED.iter().map(|e| e.swap(0, Relaxed) as f64).collect();
+    let prepared: f64 = ended.iter().sum();
+    let split: Vec<String> = Ended::ALL
+        .iter()
+        .zip(&ended)
+        .filter(|(_, n)| **n > 0.0)
+        .map(|(why, n)| format!("{:.1} {}", n / frames, why.name()))
+        .collect();
+    tracing::info!(
+        "submissions prepared separately by a thread of ours, per frame: {:.1}; the next of its queue was not joined to \
+         one for: {} (VICTORY_JOIN_PARTS)",
+        prepared / frames,
+        if split.is_empty() { "nothing".to_owned() } else { split.join(", ") }
+    );
 }
 
 #[cfg(test)]
@@ -1003,9 +1109,9 @@ mod tests {
         fn runs(&self) -> bool {
             matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
         }
-        fn take_along(&mut self, next: T) -> Result<bool, T> {
+        fn take_along(&mut self, next: T) -> Result<bool, (T, Ended)> {
             let T::Group(names, _, signals) = self else {
-                return Err(next);
+                return Err((next, Ended::Off));
             };
             match next {
                 T::Group(more, ..) if names.len() < 3 => {
@@ -1017,8 +1123,14 @@ mod tests {
                     signals.push((f, v));
                     Ok(false)
                 }
-                other => Err(other),
+                T::Group(..) => Err((next, Ended::Parts)),
+                T::Wait(..) => Err((next, Ended::Fence)),
+                T::Present(..) => Err((next, Ended::Present)),
+                other => Err((other, Ended::Off)),
             }
+        }
+        fn ended(why: Ended) {
+            ENDED_HERE.with(|e| e.borrow_mut().push(why));
         }
         fn go(self, forced: bool) {
             match self {
@@ -1065,6 +1177,8 @@ mod tests {
 
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// What ended each submission or group done, in order.
+        static ENDED_HERE: std::cell::RefCell<Vec<Ended>> = const { std::cell::RefCell::new(Vec::new()) };
         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1179,6 +1293,14 @@ mod tests {
         assert_eq!(log.lock().unwrap().last().unwrap(), "later");
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+        // One reason for each submission or group done, in order: a+b+c
+        // were as many as may go as one; the other queue had nothing more; d
+        // stood before a fence not reached; "held" before the present; the
+        // next frame's part found "later" not looked at yet; "later" alone.
+        assert_eq!(
+            ENDED_HERE.take(),
+            [Ended::Parts, Ended::Nothing, Ended::Fence, Ended::Present, Ended::Nothing, Ended::Nothing]
+        );
     }
 
     /// A wait that nothing meets holds its queue until a present, which
