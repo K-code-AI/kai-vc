@@ -2194,6 +2194,20 @@ pub(crate) extern "system" fn create_heap(
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
+/// A title descriptor heap of `count` descriptors of `kind` (0: views, 1:
+/// samplers, 2: render targets, 3: depth), shader visible or not, for tests
+/// and benches.
+#[cfg(test)]
+pub(crate) fn test_heap(kind: u32, count: u32, visible: bool) -> This {
+    // (Zeros after it: no memory of the title's for the descriptors.)
+    #[repr(C)]
+    struct Plain(HeapDesc, [u64; 8]);
+    let desc = Plain(HeapDesc { kind, count, flags: if visible { SHADER_VISIBLE } else { 0 }, nodes: 0 }, [0; 8]);
+    let mut out = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut out), crate::object::S_OK);
+    out
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)

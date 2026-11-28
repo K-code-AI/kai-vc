@@ -172,6 +172,20 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+#[cfg(test)]
+impl VertexView {
+    pub(crate) fn new(address: u64, size: u32, stride: u32) -> Self {
+        VertexView { address, size, stride }
+    }
+}
+
+#[cfg(test)]
+impl IndexView {
+    pub(crate) fn new(address: u64, size: u32, format: u32) -> Self {
+        IndexView { address, size, format }
+    }
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
