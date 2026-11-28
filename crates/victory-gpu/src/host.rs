@@ -605,20 +605,98 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]): on
+/// the thread that only drops ([`grave`]), or with `VICTORY_BURY_ASIDE=0`
+/// here. The numbers come in order, but for threads that overtake each
+/// other: one of those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+    bury_from(&RETIRED, finished, bury_lag(), bury_aside().then(grave).flatten());
+}
+
+/// [`bury`] from `retired`: what waited for submissions up to `finished`
+/// less `lag` goes to `grave`, or without one is dropped here, now.
+fn bury_from<T: Send + 'static>(
+    retired: &Mutex<std::collections::VecDeque<(u64, T)>>,
+    finished: u64,
+    lag: u64,
+    grave: Option<&grave::Grave<T>>,
+) {
+    let done = due(&mut retired.lock().unwrap_or_else(|e| e.into_inner()), finished.saturating_sub(lag));
+    if done.is_empty() {
+        return;
+    }
+    match grave {
+        Some(grave) => {
+            grave.hand(done);
         }
-        retired.drain(..n).collect()
+        None => drop(done),
+    }
+}
+
+/// The end of a landing whose last flight was `last` (0: none), the
+/// finished count already stored: `tell` gives the line its new state and
+/// wakes the waiters; `bury` lets go what waited for the flights. With the
+/// grave (`aside`) after the telling, so no waiter waits for releases;
+/// without, before it, as it always was.
+fn tell_and_bury(last: u64, aside: bool, mut bury: impl FnMut(u64), tell: impl FnOnce()) {
+    if last > 0 && !aside {
+        bury(last);
+    }
+    tell();
+    if last > 0 && aside {
+        bury(last);
+    }
+}
+
+/// What of `retired` (in order of the submission each waits for) waited
+/// for submissions up to `finished`, taken out.
+fn due<T>(retired: &mut std::collections::VecDeque<(u64, T)>, finished: u64) -> Vec<T> {
+    let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+    retired.drain(..n).map(|(_, object)| object).collect()
+}
+
+/// Whether what [`bury`] lets go is dropped by a thread of its own
+/// ([`grave`]), and a landing tells the title and wakes its waiters before
+/// it buries (`VICTORY_BURY_ASIDE=0`: dropped by the thread that buries,
+/// the relay's after the finished count and before the line; `VICTORY_AB`
+/// can flip it while the title runs).
+pub(crate) fn bury_aside() -> bool {
+    crate::toggled!("VICTORY_BURY_ASIDE")
+}
+
+/// The thread that drops what [`bury`] lets go (`grave`); none if it could
+/// not be made (then dropped where buried).
+fn grave() -> Option<&'static grave::Grave<Retired>> {
+    static GRAVE: OnceLock<Option<grave::Grave<Retired>>> = OnceLock::new();
+    GRAVE
+        .get_or_init(|| {
+            let made = grave::Grave::new("victory-bury", grave::MOST);
+            if made.is_none() {
+                tracing::warn!("no thread to drop retired objects: the thread that buries them drops them");
+            }
+            made
+        })
+        .as_ref()
+}
+
+/// For the relay's line: who dropped what [`bury`] let go, per frame.
+fn graveyard(frames: f64) -> String {
+    let aside = bury_aside();
+    let Some(grave) = grave() else {
+        return "what landed submissions let go was dropped by the thread that lands (no thread of its own)".into();
     };
-    drop(done);
+    let c = grave.counts();
+    let take = |a: &std::sync::atomic::AtomicU64| a.swap(0, Ordering::Relaxed) as f64 / frames;
+    let (dropped, us, batches, behind) = (take(&c.dropped), take(&c.dropping_us), take(&c.batches), take(&c.behind));
+    let (now, most) = c.backlog();
+    format!(
+        "what landed submissions let go (VICTORY_BURY_ASIDE={}): {dropped:.0} objects dropped by the thread of its own in {batches:.1} \
+         batches, {:.2} ms, {now} waiting for it now and at most {most} (it is behind past {}: the thread that buries then drops \
+         them, {behind:.0} objects)",
+        u8::from(aside),
+        us / 1000.0,
+        grave::MOST,
+    )
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -4408,12 +4486,13 @@ fn late_line(frames: f64) {
             "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
-             \"settles\" above are waits of other threads for it)",
+             \"settles\" above are waits of other threads for it); {}",
             r[1],
             r[0],
             r[2] / 1000.0,
             r[3] / 1000.0,
             r[4] / 1000.0,
+            graveyard(frames),
         );
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -4468,6 +4547,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod grave;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
@@ -5748,47 +5828,56 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+        }
+        let aside = bury_aside();
+        let let_go = |last| {
+            // (With the grave, after the waiters are woken: its own span.)
+            let _burying = aside.then(|| crate::timeline::span("landing: what was let go, to the thread that drops it"));
+            let burying = std::time::Instant::now();
             bury(last);
-        }
-        stage.next("landing: the rest");
-        self.log_messages();
-        crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
-        {
-            let mut line = line();
-            let Line {
-                line: items,
-                written,
-                lists,
-                settling,
-                poke,
-                landed: kept,
-                in_hand,
-                landing,
-                ..
-            } = &mut *line;
-            kept.extend(landed);
-            in_hand.clear();
-            landing.clear();
-            // What is still in the air, from the flights that are.
-            written.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+            crate::land::spent(crate::land::stat::BURY, burying);
+        };
+        tell_and_bury(last, aside, let_go, || {
+            stage.next("landing: the rest");
+            self.log_messages();
+            crate::land::spent(crate::land::stat::REST, telling);
+            RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+            {
+                let mut line = line();
+                let Line {
+                    line: items,
+                    written,
+                    lists,
+                    settling,
+                    poke,
+                    landed: kept,
+                    in_hand,
+                    landing,
+                    ..
+                } = &mut *line;
+                kept.extend(landed);
+                in_hand.clear();
+                landing.clear();
+                // What is still in the air, from the flights that are.
+                written.clear();
+                *lists = 0;
+                let mut ranges = Vec::new();
+                for item in items.iter() {
+                    if let Late::Run(flight) = item {
+                        *lists += flight.order.len().max(1);
+                        ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                        ranges.extend(flight.texture_back_ranges.iter().copied());
+                    }
                 }
+                join_ranges(written, ranges);
+                *settling = false;
+                // The landed lists are reset, and what queues hold looked at,
+                // by the helper thread (they take locks a waiter may hold).
+                *poke = true;
             }
-            join_ranges(written, ranges);
-            *settling = false;
-            // The landed lists are reset, and what queues hold looked at,
-            // by the helper thread (they take locks a waiter may hold).
-            *poke = true;
-        }
-        LINE_MOVED.notify_all();
-        LINE_LANDED.notify_all();
+            LINE_MOVED.notify_all();
+            LINE_LANDED.notify_all();
+        });
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
