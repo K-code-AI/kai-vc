@@ -38,8 +38,10 @@ umu-launcher 1.4.4, `vm.max_map_count` 1048576.
 Done:
 
 - `cargo xwin build` and `cargo xwin clippy -- -D warnings` pass. CI has a
-  `linux-cross` job that runs both. Three existing clippy warnings on `main`,
-  which also failed the Windows job, were fixed.
+  `linux-cross` job that runs both. (Three clippy fixes made here were
+  already on upstream `main`, so they dropped out in the rebase onto
+  `d4b5d51`. Upstream `main` has other clippy findings, covered by open
+  PRs.)
 - `scripts/play-proton.sh` (launcher) and `scripts/test-proton.sh` (tests
   under Proton) are in, with notes in `linux-proton.md`. The launcher passes
   `victory.exe` by its `Z:\` path: given a Unix path, Proton starts the
@@ -84,6 +86,22 @@ Still failing in `victory-gpu` (458 pass, 19 fail), for Phase 2:
 | Proton - Experimental 20261027b | 3.1.0 | | | replaced by the update |
 
 - Both 3.2 Protons build a D3D12 device and report shader model 6.9.
+- **3.2.0 is not enough for the game either** (open PR #1199, RTX 4090).
+  dxil-spirv overflows its stack translating seven of the game's compute
+  shaders, so those pipelines are never made and heads, textures and light
+  go missing: `17829ac71aab4e8d`, `32ed072b9f845048`, `559d9f0184e15fe3`,
+  `a1b20bc47e3c9597`, `afeea48bbb9913ad`, `e8c962358d862e3f`,
+  `fdd56d97a806bcca`. A 64 MB thread stack did not help. **vkd3d-proton
+  master** (`71cae091b`: the `d3d12.dll` and `d3d12core.dll` of its CI build)
+  made all ~1930 pipelines. To use it:
+  - take the two DLLs from vkd3d-proton's CI build of master (GitHub
+    Actions artifacts of HansKristian-Work/vkd3d-proton);
+  - put them in the prefix's `drive_c/windows/system32`, replacing Proton's.
+    Proton may restore its own when it updates the prefix, so do this in a
+    prefix of its own.
+
+  The `running under Wine` line then reports the git description of the
+  master build. Check that it says master (later than 3.2), not 3.2.0.
 - Steam has Proton Experimental fully installed (`StateFlags 4`, build
   26920586). "Update on launch" is Steam's auto-update setting; nothing more
   is needed.
@@ -95,6 +113,43 @@ Still failing in `victory-gpu` (458 pass, 19 fail), for Phase 2:
   downgrades a prefix when another version opens it, so give each Proton its
   own prefix (`--prefix ~/Games/victory-prefix-ge`, `...-exp`) before
   comparing them.
+
+### Launcher settings found by others (not in `play-proton.sh` yet)
+
+Two settings from open upstream PRs belong in `scripts/play-proton.sh`. Add
+them before the baseline run, or the run measures problems that are already
+known:
+
+1. **`VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`** (#1199). With that
+   Vulkan extension on, NVIDIA's driver and vkd3d-proton wrap a 32-bit
+   buffer offset and read 4 GiB past a buffer (cause from Marvisak/VIctory#542).
+   Runs then ended after 2 to 14 minutes with `Xid 13` (MMU fault) or
+   `Xid 109` (context switch timeout) in the kernel log, and the title's
+   watchdog crashed it about 30 s later (#628). With the extension off: 9 to
+   10 minute runs and hours of play without one Xid 13 or 109.
+   - Also from #1199: with vkd3d-proton master, which uses
+     `VK_EXT_descriptor_heap` by default since 2026-10-22, every run from one
+     save hit `Xid 31` (`MMU Fault: ENGINE GRAPHICS`, also
+     vkd3d-proton#3197). `VKD3D_CONFIG=no_descriptor_heap` stopped it (4 of 4
+     runs). Keep it as a launcher option, not a default, until it shows up
+     here.
+2. **NVIDIA's shader disk cache under umu** (#926, RTX 3080 Ti). Steam sets
+   it for its own games; nothing sets it under `umu-run`, and vkd3d-proton's
+   cache keeps only SPIR-V, so every run compiles every pipeline again (46 %
+   of CPU samples were NVIDIA's compiler three minutes in). The settings:
+
+   ```sh
+   export __GL_SHADER_DISK_CACHE=1
+   export __GL_SHADER_DISK_CACHE_PATH="$HOME/.cache/victory/nvidia"
+   export __GL_SHADER_DISK_CACHE_SIZE=4294967295   # under 4 GiB: 2^34 left it unwritten
+   export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+   ```
+
+   With the cache, the second run had 237 pipelines still being made at 90
+   seconds, against 508 at two minutes in the first. `play-proton.sh`
+   already keeps `VKD3D_SHADER_CACHE_PATH` in the prefix. Put NVIDIA's cache
+   beside it (`$prefix/nvidia-cache`), keeping the defaults overridable from
+   the environment as the script's other settings are.
 
 ### The game files
 
@@ -119,37 +174,67 @@ RTX 2060 SUPER. That decides Phase 4 here:
 Phase 1 (launcher without PowerShell) and Phase 2 (first game runs) can go in
 parallel. Suggested order:
 
-1. **Baseline run** (plan step 10). Repeat the earlier run on GE-Proton11-14,
-   then on Proton Experimental, each with its own prefix:
+0. **Launcher settings.** Add the two settings above to `play-proton.sh`
+   (`VK_NV_raw_access_chains` off, NVIDIA's shader cache in the prefix), plus
+   an option for `VKD3D_CONFIG=no_descriptor_heap`.
+1. **Baseline run** (plan step 10). Use three prefixes:
+   - GE-Proton11-14;
+   - Proton Experimental;
+   - a prefix with vkd3d-proton master's DLLs, which is the one expected to
+     make every pipeline.
 
    ```sh
    scripts/play-proton.sh --prefix ~/Games/victory-prefix-ge \
        --exe "game/GTA VI/game_scarlett_master.exe" -- --dlss off
    ```
 
-   Then read the log:
+   On 3.2.0, expect the seven shaders listed above to fail (dxil-spirv stack
+   overflow); on master, none. Then read the log:
    - check the `running under Wine` line;
    - find the `<why>: suspending the title` line if the run ends;
    - count `host pipeline` lines;
    - look for compile failures of the helper shaders (`D3DCompile`, the
      `ambient` and `indirect` passes);
    - use `--proton-log` for Proton's own log.
-2. **Helper shaders** (step 11). Biggest known breakage. Precompile the SM 5.1
-   helper HLSL to DXBC once, commit the blobs (our own code, allowed by the
-   asset policy) and load those instead of calling `D3DCompile`. The
-   `victory-gpu` tests under `scripts/test-proton.sh -p victory-gpu` show
-   when it works: 12 should pass.
+2. **Helper shaders** (step 11). Biggest known breakage, but **open upstream
+   PRs already address it**:
+   - #925 (DXC fallback for every helper shader, including the dropped
+     `[RootSignature]`);
+   - #605 and #627 (earlier versions).
+
+   Don't write a new fix. Test #925 under Proton and report on it: check out
+   its branch, run `scripts/test-proton.sh -p victory-gpu` (the 12
+   helper-shader tests should pass), then a game run. Precompiled DXBC blobs
+   stay an option only if #925 is not taken.
 3. **Phase 1, steps 5 and 6.** Replace PowerShell in the downloads and in the
    F1 menu's restart. DLSS files are needed before step 22, and there is no
-   PowerShell in the prefix.
+   PowerShell in the prefix. Open PR #873 already adds Linux shell scripts
+   for the DLSS and MFG Unlocker downloads; use or review it, and limit this
+   step to the built-in download in `victory.exe` and the restart.
 4. **Step 22.** `scripts/play-proton.sh -- upscaler-check --device` once
    NVIDIA's files are there. The RTX 2060 SUPER covers DLSS Super Resolution.
-5. **Write tracking** (step 15). Our own record of placeholders, then the two
-   section-view tests.
+5. **Write tracking** (step 15). Our own record of placeholders, then the
+   section-view tests (three on upstream `d4b5d51`, with
+   `a_block_guarded_before_we_were_told_of_its_view_can_be_written`).
 
-Uncommitted at the end of this session: everything listed under "Done" and
-"Fixed on the way" above, plus `docs/proton-plan.md` itself. Phase 0 is
-ready to commit as one change.
+Phase 0 is on `proton-phase0` in the fork (cva68/VIctory-NVIDIA), rebased on
+upstream `d4b5d51`. On that base, the tests under Proton give `victory-gpu`
+529 passed, 21 failed: the 12 helper-shader tests, 5 write tracking, 3
+descriptor bytes, and 1 WARP adapter (Proton has none). Every other crate
+passes.
+
+### Overlapping upstream PRs (open on 2026-11-29)
+
+| PR | What | Bearing on this plan |
+|---|---|---|
+| #925, #605, #627 | DXC fallback for helper shaders | step 11 |
+| #873 | Linux DLSS and MFG Unlocker download scripts | step 5 |
+| #926 | NVIDIA shader cache under umu, borderless window, Wine's HLSL compiler (docs) | launcher, step 13 |
+| #1199 | vkd3d-proton master, `VK_NV_raw_access_chains`, Xid 13/109/31, gamescope (docs) | steps 10 and 12, launcher |
+| #1226 | opt-in file-backed XMem under Wine (8 GB cards) | step 15, memory |
+| #1355 | functional descriptor test in place of raw bytes | step 14 |
+| #1294 | CI test-gate and workflow checks (also edits `ci.yml`) | the `linux-cross` job |
+| #1517, #1527, #1566 | main's clippy (the `linux-cross` job is red until they merge) | CI |
 
 ## Windows-only dependencies found in the code
 
