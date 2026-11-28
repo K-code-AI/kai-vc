@@ -1088,14 +1088,33 @@ fn record_ops(own: &Own, ops: &[Op], mut places: HashMap<(usize, usize, usize, u
 /// its GPU address, bytes), as [`crate::descriptor::constant_slot`] does.
 type SetSlot<'a> = dyn Fn(usize, u32, &ID3D12Resource, u64, u32) + Sync + 'a;
 
+/// Whether the fills' slots are made on the submitting thread alone
+/// (`VICTORY_CARD_SLOTS_ONE_THREAD=0`: on eight parts spread over the threads
+/// of `crate::land::each_under`, as before).
+///
+/// Each slot the card's steps point lets go of what it showed before, one of
+/// our other buffers between in the air most often: into the one queue of
+/// what is let go (`crate::host::retire_resource`), under its lock, and the
+/// buffer it shows now is held (one count of one object for all of them).
+/// On six threads they stood in line for both: in `planning_bench` (3,200
+/// fills a frame, four of our lists in the air; eight runs each way, in
+/// turns), with other builds running on the machine, the slots took 1,200 us
+/// a frame on eight parts against 545 on one thread, and the other parts were
+/// slower beside them too: the whole planning 2.09 ms a frame against 1.03.
+/// With the machine quieter the two were even (1.13 ms against 1.16, ten
+/// runs each way): the threads help only when they are not waited for.
+fn slots_one_thread() -> bool {
+    crate::toggled!("VICTORY_CARD_SLOTS_ONE_THREAD")
+}
+
 /// The last part: the fills' slots are pointed at their bytes in `between`.
 fn point_slots(ops: &[Op], between: &ID3D12Resource, set: &SetSlot<'_>) {
     // SAFETY: a live buffer.
     let gpu = unsafe { between.GetGPUVirtualAddress() };
-    // (11,000 slots a frame in a street, two descriptors each: on
-    // several threads, a slot always on the same one, in the steps'
-    // order.)
-    let parts = if ops.len() < 256 { 1 } else { 8 };
+    // (11,000 slots a frame in a street, two descriptors each: with
+    // `slots_one_thread` off on several threads, a slot always on the same
+    // one, in the steps' order.)
+    let parts = if ops.len() < 256 || slots_one_thread() { 1 } else { 8 };
     crate::land::each_under(parts, &|part| {
         for op in ops {
             if let To::Slot(heap, index) = &op.to
