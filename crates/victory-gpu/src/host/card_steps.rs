@@ -504,8 +504,9 @@ fn plan_with(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
+        // (Not boxed: a box for each of 3,200 fills a frame was half of this.)
+        let (mut every, mut of_copies) = (0..out.len(), copies.iter().copied());
+        let ahead: &mut dyn Iterator<Item = usize> = if writes { &mut every } else { &mut of_copies };
         for k in ahead {
             let (j, at): (usize, u32) = out[k];
             let Some((jr, jw)) = reads_writes(&does[j]) else {
