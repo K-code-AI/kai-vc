@@ -21,6 +21,9 @@
 //! `VICTORY_BENCH_THREADS` (8), `VICTORY_BENCH_PIPELINES` (160): sizes.
 //! `VICTORY_BENCH_PROFILE=1`: the translating threads are sampled every
 //! quarter millisecond and the functions they were in are printed.
+//! `VICTORY_BENCH_AB=<switch>[,<switch>..]`: those switches of `toggled!`
+//! are turned off and on frame by frame, and the median on/off ratio of
+//! the frame pairs is printed.
 
 use super::*;
 use crate::draw::{IndexView, VertexView};
@@ -357,6 +360,7 @@ mod state {
 }
 
 /// Medians of the frames' times, and the calls a frame.
+#[derive(Clone, Copy)]
 struct Measured {
     frame_ms: f64,
     /// The threads' time translating (waits for locks included), and the
@@ -378,14 +382,24 @@ fn cycles() -> u64 {
     n
 }
 
-fn run(world: &World, threads: usize, frames: usize, warm: usize, profile: Option<&profile::Sampler>) -> Measured {
-    let mut walls = Vec::new();
-    let mut cpus = Vec::new();
-    let mut spent = Vec::new();
-    let mut calls = 0;
+/// Whether the switches `VICTORY_BENCH_AB` names are on in frame `f` after
+/// the warm-up: off and on in turn, pairs of frames in either order.
+fn ab_side(f: usize) -> bool {
+    let (pair, second) = (f / 2, f % 2 == 1);
+    second != (pair % 2 == 1)
+}
+
+/// Each frame measured: (wall ms, thread ms, cycles, calls, side).
+type Frames = Vec<(f64, f64, f64, u64, bool)>;
+
+fn run(world: &World, threads: usize, frames: usize, warm: usize, profile: Option<&profile::Sampler>) -> Frames {
+    let ab = std::env::var_os("VICTORY_BENCH_AB").is_some();
+    let mut measured = Vec::new();
     let all: Vec<Lists> = (0..threads).map(|_| lists()).collect();
     let mut rngs: Vec<Rng> = (0..threads).map(|t| Rng(0x9e37_79b9_7f4a_7c15 ^ ((t as u64 + 1) * 0x1000_0001))).collect();
     for f in 0..warm + frames {
+        let side = ab && ab_side(f.saturating_sub(warm));
+        crate::switch::set_bench_bits(if side { u32::MAX } else { 0 });
         let began = std::time::Instant::now();
         let busy = AtomicU64::new(0);
         let ran = AtomicU64::new(0);
@@ -405,6 +419,7 @@ fn run(world: &World, threads: usize, frames: usize, warm: usize, profile: Optio
                     .unwrap();
             }
         });
+        let wall = began.elapsed().as_secs_f64() * 1e3;
         // What the frame recorded runs (untimed): textures are uploaded once,
         // as in a run, and the dynamic slots come back.
         if submit() {
@@ -416,17 +431,38 @@ fn run(world: &World, threads: usize, frames: usize, warm: usize, profile: Optio
         }
         crate::frame::test_advance();
         if f >= warm {
-            walls.push(began.elapsed().as_secs_f64() * 1e3);
-            cpus.push(busy.load(Ordering::Relaxed) as f64 / 1e6);
-            spent.push(ran.load(Ordering::Relaxed) as f64);
-            calls = made.load(Ordering::Relaxed);
+            let busy = busy.load(Ordering::Relaxed) as f64 / 1e6;
+            measured.push((wall, busy, ran.load(Ordering::Relaxed) as f64, made.load(Ordering::Relaxed), side));
         }
     }
-    let median = |v: &mut Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    };
-    Measured { frame_ms: median(&mut walls), cpu_ms: median(&mut cpus), cycles: median(&mut spent), calls }
+    measured
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The medians of the frames of one side.
+fn summed(frames: &Frames, side: Option<bool>) -> Measured {
+    let of: Vec<_> = frames.iter().filter(|f| side.is_none_or(|s| f.4 == s)).collect();
+    Measured {
+        frame_ms: median(of.iter().map(|f| f.0).collect()),
+        cpu_ms: median(of.iter().map(|f| f.1).collect()),
+        cycles: median(of.iter().map(|f| f.2).collect()),
+        calls: of.first().map_or(0, |f| f.3),
+    }
+}
+
+fn result(label: &str, m: Measured) {
+    eprintln!(
+        "BENCH_RESULT{label} ns_per_call={:.1} cycles_per_call={:.0} cpu_ms={:.2} frame_ms={:.2} calls={}",
+        m.cpu_ms * 1e6 / m.calls as f64,
+        m.cycles / m.calls as f64,
+        m.cpu_ms,
+        m.frame_ms,
+        m.calls
+    );
 }
 
 #[test]
@@ -444,7 +480,31 @@ fn a_frame_of_list_calls_on_eight_threads() {
     let threads = env("VICTORY_BENCH_THREADS", 8);
     let frames = env("VICTORY_BENCH_FRAMES", 30);
     let sampler = (std::env::var_os("VICTORY_BENCH_PROFILE").is_some_and(|v| v == "1")).then(profile::Sampler::start);
-    let m = run(&world, threads, frames, 10, sampler.as_ref());
+    let measured = run(&world, threads, frames, 10, sampler.as_ref());
+    if std::env::var_os("VICTORY_BENCH_AB").is_some() {
+        // Each pair of frames, on against off: the median of the ratios.
+        let ratio = |k: usize| {
+            let pairs: Vec<f64> = measured
+                .chunks_exact(2)
+                .map(|p| {
+                    let (off, on) = if p[0].4 { (&p[1], &p[0]) } else { (&p[0], &p[1]) };
+                    let at = |f: &(f64, f64, f64, u64, bool)| [f.0, f.1, f.2][k] / f.3 as f64;
+                    at(on) / at(off)
+                })
+                .collect();
+            median(pairs)
+        };
+        result("_OFF", summed(&measured, Some(false)));
+        result("_ON", summed(&measured, Some(true)));
+        eprintln!(
+            "BENCH_AB pairs={} on/off: thread time {:.3}, cycles {:.3}, wall {:.3}",
+            measured.len() / 2,
+            ratio(1),
+            ratio(2),
+            ratio(0)
+        );
+    }
+    let m = summed(&measured, None);
     eprintln!(
         "bench: {} calls a frame on {threads} threads, median of {frames} frames: {:.2} ms a frame, {:.1} ms of CPU, {:.0} ns a call",
         m.calls,
@@ -452,14 +512,7 @@ fn a_frame_of_list_calls_on_eight_threads() {
         m.cpu_ms,
         m.cpu_ms * 1e6 / m.calls as f64
     );
-    eprintln!(
-        "BENCH_RESULT ns_per_call={:.1} cycles_per_call={:.0} cpu_ms={:.2} frame_ms={:.2} calls={}",
-        m.cpu_ms * 1e6 / m.calls as f64,
-        m.cycles / m.calls as f64,
-        m.cpu_ms,
-        m.frame_ms,
-        m.calls
-    );
+    result("", m);
     if let Some(s) = sampler {
         s.report();
     }
