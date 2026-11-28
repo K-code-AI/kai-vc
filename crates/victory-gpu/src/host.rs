@@ -3767,8 +3767,17 @@ fn joins_asked() -> (usize, usize) {
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
     let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+    let parts = match crate::ab::pick("VICTORY_JOIN_PARTS") {
+        Some(on) => if on { 8 } else { 1 },
+        None => parts,
+    };
+    // Diagnostics: with `VICTORY_AB` naming `VICTORY_JOIN_WIDE`, the caps are
+    // raised in its phases, to measure what they cost and what larger joins
+    // cost (lists held, landings, flights in the air) under the same load.
+    // (A release build takes larger caps from the two variables.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_WIDE") == Some(true) {
+        return (if parts > 1 { parts.max(32) } else { 1 }, lists.max(1024));
     }
     (parts, lists)
 }
