@@ -1028,11 +1028,71 @@ fn choose(written: &[(usize, usize)], runs: &[&HostList], stage: u32) -> Result<
 /// What the card does for the steps chosen, before anything is recorded.
 struct Planned {
     ops: Vec<Op>,
-    /// The places read (host copy, address, bytes, level): where in the
-    /// buffer between their bytes are.
-    places: HashMap<(usize, usize, usize, u32), u64>,
+    /// The copies into the buffer between: from the host copy, the address,
+    /// the bytes, to where in the buffer, on which level.
+    reads: Vec<(Arc<Shadow>, usize, usize, u64, u32)>,
     /// The bytes of the buffer between used.
     end: u64,
+}
+
+/// Whether places read that lie near one another in the same host copy, on
+/// the same level, are brought into the buffer between by one copy, as
+/// they lie (`VICTORY_CARD_READS_JOINED=0`: a copy for each, as before).
+///
+/// Each copy recorded is some 0.3 us of the submitting thread, and the
+/// places of the title's ring of constants lie side by side. `planning_bench`,
+/// runs each way in turns, medians per frame of the list: 101 us against 231
+/// with 300 places a frame, 82 against 1,676 with 3,000.
+fn reads_joined() -> bool {
+    crate::toggled!("VICTORY_CARD_READS_JOINED")
+}
+
+/// Bytes between two places read that are copied with them rather than
+/// begin a copy of their own ([`reads_joined`]).
+const JOINED_GAP: usize = 4096;
+
+/// Where in the buffer between each of `places` (host copy by address,
+/// address, bytes, level) is, and the copies that bring them: the place
+/// whose host copy and level it is, the address, the bytes, where they go.
+/// `joined`: [`reads_joined`]; without it each place has its own, one behind
+/// the other as they come. A place's bytes begin at a multiple of 256 (a
+/// constant buffer's start): one joins the copy before only if it lies a
+/// multiple of 256 behind that copy's start.
+#[allow(clippy::type_complexity)]
+fn lay_out(places: &[(usize, usize, usize, u32)], joined: bool) -> Result<(Vec<u64>, Vec<(usize, usize, usize, u64)>, u64), &'static str> {
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    if joined {
+        order.sort_unstable_by_key(|&k| (places[k].0, places[k].3, places[k].1));
+    }
+    let mut at = vec![0u64; places.len()];
+    let mut copies: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let mut end = 0u64;
+    for k in order {
+        let (copy, src, len, level) = places[k];
+        if let Some(last) = copies.last_mut()
+            && joined
+            && (places[last.0].0, places[last.0].3) == (copy, level)
+            && src <= last.1 + last.2 + JOINED_GAP
+            && (src - last.1) % 256 == 0
+        {
+            let grown = (src + len).max(last.1 + last.2) - last.1;
+            end = last.3 + grown as u64;
+            if end > BETWEEN {
+                return Err("too much at once");
+            }
+            last.2 = grown;
+            at[k] = last.3 + (src - last.1) as u64;
+            continue;
+        }
+        let start = end.next_multiple_of(256);
+        if start + len as u64 > BETWEEN {
+            return Err("too much at once");
+        }
+        copies.push((k, src, len, start));
+        at[k] = start;
+        end = start + len as u64;
+    }
+    Ok((at, copies, end.next_multiple_of(256)))
 }
 
 /// The second part: for each step `chosen` of `does` (`steps`: which step
@@ -1050,7 +1110,7 @@ fn ops_of(
     let asked = chosen.iter().filter_map(|&(i, _)| reads_writes(&does[i])).flat_map(|(r, w)| [r, w]);
     let mut writers = Writers::new(writers, asked, writers_sweep());
     let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-    let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+    let mut places: HashMap<(usize, usize, usize, u32), (u64, Arc<Shadow>)> = HashMap::default();
     // Some 2,800 fills a frame, of a few hundred places: what holds each
     // is looked for once, as long as no copy is added to the writers.
     let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
@@ -1076,7 +1136,7 @@ fn ops_of(
         };
         let place = (Arc::as_ptr(&from) as usize, src, len, level);
         let at = match places.get(&place) {
-            Some(&at) => at,
+            Some(&(at, _)) => at,
             None => {
                 if end + len as u64 > BETWEEN {
                     return Err("too much at once");
@@ -1086,7 +1146,7 @@ fn ops_of(
                 }
                 let at = end;
                 end = (end + len as u64).next_multiple_of(256);
-                places.insert(place, at);
+                places.insert(place, (at, from.clone()));
                 at
             }
         };
@@ -1124,12 +1184,29 @@ fn ops_of(
             to,
         });
     }
-    Ok(Planned { ops, places, end })
+    // The places as they came, and where they go.
+    let mut places: Vec<((usize, usize, usize, u32), (u64, Arc<Shadow>))> = places.into_iter().collect();
+    places.sort_unstable_by_key(|(_, (at, _))| *at);
+    let keys: Vec<(usize, usize, usize, u32)> = places.iter().map(|(key, _)| *key).collect();
+    // (What is copied with them between places may not fit where they
+    // would one by one: then one by one.)
+    let (at, copies, end) = match lay_out(&keys, reads_joined()) {
+        Err(_) if reads_joined() => lay_out(&keys, false)?,
+        laid => laid?,
+    };
+    // (Each op's place was where it came; `at` says where it goes.)
+    let came: HashMap<u64, u64> = places.iter().zip(&at).map(|((_, (was, _)), &now)| (*was, now)).collect();
+    for op in &mut ops {
+        op.at = came[&op.at];
+    }
+    let reads = copies.into_iter().map(|(k, src, len, at)| (places[k].1.1.clone(), src, len, at, places[k].0.3)).collect();
+    Ok(Planned { ops, reads, end })
 }
 
 /// The third part: records `planned` into `own`'s list, and closes it.
 /// Returns the destinations of its copies (host copy, from, to).
-fn record_ops(own: &Own, ops: &[Op], mut places: HashMap<(usize, usize, usize, u32), u64>, end: u64) -> Vec<(Arc<Shadow>, usize, usize)> {
+#[allow(clippy::type_complexity)]
+fn record_ops(own: &Own, ops: &[Op], reads: &[(Arc<Shadow>, usize, usize, u64, u32)], end: u64) -> Vec<(Arc<Shadow>, usize, usize)> {
     // First every refresh, then the writes: the bytes compared with are
     // the title's. (One step for each host copy, over all that is read of
     // it: a flush brings a copy up to date from the first range asked for
@@ -1162,15 +1239,14 @@ fn record_ops(own: &Own, ops: &[Op], mut places: HashMap<(usize, usize, usize, u
     // list then goes to the card empty.)
     let levels = if ops.is_empty() { 0 } else { ops.iter().map(|op| op.level).max().unwrap_or(0) + 1 };
     for level in 0..levels {
-        let mut reads = Vec::new();
+        let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = reads
+            .iter()
+            .filter(|r| r.4 == level)
+            .map(|(from, src, len, at, _)| (&from.buffer, from.offset(*src as u64), *at, *len as u64))
+            .collect();
         let mut writes = Vec::new();
         for op in ops.iter().filter(|op| op.level == level) {
             let len = op.len as u64;
-            let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-            // (Each place once.)
-            if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                reads.push(read);
-            }
             match &op.to {
                 To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                 To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
@@ -1285,8 +1361,8 @@ impl Host {
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
-        let Planned { ops, places, end } = planned;
-        let copied = record_ops(&own, &ops, places, end);
+        let Planned { ops, reads, end } = planned;
+        let copied = record_ops(&own, &ops, &reads, end);
         spent.next("steps on the card: the slots");
         point_slots(&ops, &own.between, &crate::descriptor::constant_slot);
         for s in &shown {
@@ -1832,6 +1908,65 @@ mod tests {
         }
     }
 
+    /// Joined or not, the copies into the buffer between leave each place's
+    /// bytes where it says, at a multiple of 256, in the buffer; not joined,
+    /// one behind the other as they came; joined, places side by side in one
+    /// host copy and level take one copy.
+    #[test]
+    fn places_read_are_where_their_copies_put_them() {
+        let mut seed = 5u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 8) % n) as usize
+        };
+        // Two host copies of 64 KiB, as bytes by address.
+        let source = |copy: usize, at: usize| (copy * 131 + at * 7 + at / 251) as u8;
+        let (mut fewer, mut tried) = (0, 0);
+        for round in 0..400 {
+            let mut places: Vec<(usize, usize, usize, u32)> = Vec::new();
+            for _ in 0..1 + random(40) {
+                let src = if round % 2 == 0 { random(256) * 256 } else { random(60_000) };
+                let place = (random(2), src, 1 + random(600), random(2) as u32);
+                if !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+            for joined in [false, true] {
+                let (at, copies, end) = lay_out(&places, joined).unwrap();
+                assert!(end <= BETWEEN && end % 256 == 0);
+                let mut between = vec![None; end as usize];
+                for &(k, src, len, to) in &copies {
+                    assert_eq!(to % 256, 0);
+                    for i in 0..len {
+                        assert!(between[to as usize + i].is_none(), "copies overlap: {copies:?}");
+                        between[to as usize + i] = Some((places[k].0, places[k].3, source(places[k].0, src + i)));
+                    }
+                }
+                for (k, &(copy, src, len, level)) in places.iter().enumerate() {
+                    assert_eq!(at[k] % 256, 0, "{places:?}");
+                    for i in 0..len {
+                        assert_eq!(between[at[k] as usize + i], Some((copy, level, source(copy, src + i))), "place {k} of {places:?}, joined {joined}");
+                    }
+                }
+                if joined {
+                    tried += 1;
+                    fewer += usize::from(copies.len() < places.len());
+                } else {
+                    // As before: each place behind the one before, as they came.
+                    let mut end = 0u64;
+                    for (k, place) in places.iter().enumerate() {
+                        assert_eq!((at[k], copies[k]), (end, (k, place.1, place.2, end)));
+                        end = (end + place.2 as u64).next_multiple_of(256);
+                    }
+                }
+            }
+        }
+        assert!(fewer > tried / 4, "{fewer} of {tried}");
+        // Too much for the buffer, joined or not.
+        let big = [(0, 0, BETWEEN as usize / 2 + 1, 0), (0, 1 << 30, BETWEEN as usize / 2 + 1, 0)];
+        assert!(lay_out(&big, false).is_err() && lay_out(&big, true).is_err());
+    }
+
     /// Reads are all before writes, between two buffers and within one, and
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
@@ -1988,8 +2123,8 @@ mod tests {
                 let planned = ops_of(&does, &steps, &chosen, all.iter().map(|w| Writer { shadow: w.shadow.clone(), ..*w }).collect(), &runs).unwrap();
                 lap(3, &mut frame);
                 let own = host.own_list().unwrap();
-                let Planned { ops, places, end } = planned;
-                record_ops(&own, &ops, places, end);
+                let Planned { ops, reads, end } = planned;
+                record_ops(&own, &ops, &reads, end);
                 lap(4, &mut frame);
                 point_slots(&ops, &own.between, &set);
                 lap(5, &mut frame);
