@@ -31,3 +31,26 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
+
+  # The same program built on Linux for Proton (docs/linux-proton.md), so a
+  # change that only builds with Microsoft's own tools shows up here.
+  linux-cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Where cargo-xwin keeps Microsoft's CRT and Windows SDK between runs.
+      XWIN_CACHE_DIR: ${{ github.workspace }}/.xwin-cache
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: .xwin-cache
+          key: xwin-${{ runner.os }}-v1
+      - run: cargo install --locked cargo-xwin
+      - name: Clippy
+        run: cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Build
+        run: cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc
