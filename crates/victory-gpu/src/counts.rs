@@ -17,10 +17,14 @@ pub(crate) const DISPATCHES: usize = 2;
 pub(crate) const DRAWN: usize = 3;
 pub(crate) const DISPATCHED: usize = 4;
 pub(crate) const DROPPED: usize = 5;
+/// Of [`DROPPED`], by reason (`crate::draw` `count_dropped`).
+pub(crate) const DROPPED_NO_PIPELINE: usize = 6;
+pub(crate) const DROPPED_LEFT_OUT: usize = 7;
+pub(crate) const DROPPED_BIND: usize = 8;
 /// The tests' own.
 #[cfg(test)]
-const TESTED: usize = 6;
-const COUNTERS: usize = 7;
+const TESTED: usize = 9;
+const COUNTERS: usize = 10;
 
 /// One thread's counters, on lines of their own.
 #[repr(align(128))]

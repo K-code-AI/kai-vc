@@ -781,9 +781,28 @@ pub(crate) fn dropped_now() -> u64 {
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
-pub(crate) fn take_dropped() -> u64 {
-    crate::counts::take(crate::counts::DROPPED)
+/// since the last call: all, and of them those whose pipeline is left out on
+/// purpose, those without a host pipeline (being made or refused), and those
+/// that could not be bound (a descriptor table without room, a root view
+/// without a view, an index buffer not found, and the like).
+pub(crate) fn take_dropped() -> [u64; 4] {
+    use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, take};
+    [take(DROPPED), take(DROPPED_LEFT_OUT), take(DROPPED_NO_PIPELINE), take(DROPPED_BIND)]
+}
+
+/// Counts a draw or dispatch not run: why, as `crate::pipeline::host_missing`
+/// says (true: left out on purpose, false: no host pipeline, `None`: it
+/// could not be bound).
+fn count_dropped(missing: Option<bool>) {
+    crate::counts::add(crate::counts::DROPPED, 1);
+    crate::counts::add(
+        match missing {
+            Some(true) => crate::counts::DROPPED_LEFT_OUT,
+            Some(false) => crate::counts::DROPPED_NO_PIPELINE,
+            None => crate::counts::DROPPED_BIND,
+        },
+        1,
+    );
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -4139,13 +4158,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(Some(true));
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(Some(true));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4158,7 +4177,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This).or(Some(false)));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4174,7 +4193,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(None);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4895,7 +4914,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5383,7 +5402,7 @@ impl State {
             crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5566,7 +5585,7 @@ impl State {
             crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            crate::counts::add(crate::counts::DROPPED, 1);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6744,6 +6763,24 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dropped_tests {
+    /// Each drop counts once in all, and once under its reason.
+    #[test]
+    fn a_drop_counts_under_its_reason() {
+        use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, total};
+        let before = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        super::count_dropped(Some(true));
+        super::count_dropped(Some(false));
+        super::count_dropped(Some(false));
+        super::count_dropped(None);
+        let after = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        // (Other tests may drop draws meanwhile: at least these.)
+        let d: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert!(d[0] >= 4 && d[1] >= 1 && d[2] >= 2 && d[3] >= 1, "{d:?}");
     }
 }
 
