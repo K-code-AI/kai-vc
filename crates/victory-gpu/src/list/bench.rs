@@ -154,6 +154,25 @@ fn build(cache: &std::path::Path, most: usize) -> World {
     let samplers = crate::descriptor::test_heap(1, 2048, true);
     let mut rooms = [Room::new(views, 1 << 20), Room::new(samplers, 2048)];
     let textures: Vec<This> = (0..TEXTURES).map(|i| crate::resource::test_texture(64 << (i % 3), 64, 28, 0)).collect();
+    // Most of the title's textures are views of memory it placed them in
+    // (device 0x230): as many again, 64 KiB apart in one stretch.
+    let placed_memory = buffer_address(crate::resource::test_buffer(TEXTURES as u64 * (64 << 10)));
+    let placed = |i: usize| {
+        let width = 64u32 << (i % 3);
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        resource[4] = width;
+        resource[6] = 64;
+        resource[7] = 1 | 1 << 16;
+        resource[8] = 28;
+        resource[9] = 1;
+        let address = placed_memory + i as u64 * (64 << 10);
+        let mut view = [0u32; 16];
+        view[..6].copy_from_slice(&[28, 4, 0x1688, 0, 0, 1]);
+        view[10] = address as u32;
+        view[11] = (address >> 32) as u32;
+        (resource, view)
+    };
     let storage: Vec<This> = (0..64).map(|_| crate::resource::test_texture(256, 256, 28, 4)).collect();
     // Buffers of 256 KiB: views of them, vertices and indices.
     let datas: Vec<This> = (0..BUFFERS).map(|_| crate::resource::test_buffer(256 << 10)).collect();
@@ -218,6 +237,10 @@ fn build(cache: &std::path::Path, most: usize) -> World {
                             let first = rng.below(12 << 10) as u32 * 4;
                             let desc = [39, 1, 0x1688, 0, first, 0, 4096, 0, 1, 0];
                             crate::descriptor::create_srv(null, datas[rng.skewed(BUFFERS)], &desc, handle);
+                        }
+                        (ResourceType::Srv, _) if rng.unit() < 0.75 => {
+                            let (resource, view) = placed(rng.skewed(TEXTURES));
+                            crate::descriptor::create_placed_srv(null, &resource, &view, handle);
                         }
                         (ResourceType::Srv, _) => {
                             crate::descriptor::create_srv(null, textures[rng.skewed(TEXTURES)], std::ptr::null(), handle);
