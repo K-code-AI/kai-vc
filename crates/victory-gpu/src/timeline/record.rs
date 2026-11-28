@@ -363,9 +363,32 @@ pub(crate) fn title_thread() {
     }
 }
 
+/// Our threads that translate the title's lists ([`crate::list::thin`]),
+/// noted once as each starts; sampled beside the title's with
+/// `VICTORY_TIMELINE_LISTS=1`, for where their time goes (no span of ours
+/// says what inside a list call is slow).
+static LISTS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+
+/// This thread translates lists: sampled with `VICTORY_TIMELINE_LISTS=1`.
+pub(crate) fn list_thread() {
+    let id = thread();
+    for place in &LISTS {
+        if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Whether [`LISTS`] are sampled too (`VICTORY_TIMELINE_LISTS=1`).
+fn lists_sampled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_LISTS").is_some_and(|v| v == "1"))
+}
+
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). With [`lists_sampled`] our
+/// list threads too.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -376,8 +399,9 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    let lists: &[AtomicU32] = if lists_sampled() { &LISTS } else { &[] };
     while on() {
-        for place in &TITLES {
+        for place in TITLES.iter().chain(lists) {
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
                 continue;
