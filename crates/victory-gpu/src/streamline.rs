@@ -1345,6 +1345,10 @@ pub(crate) fn take_movie_plane(frame: u64) -> bool {
 /// part without waiting. The caller at the title's Present passes its own
 /// `now_ms`; the async worker uses the result already taken.
 fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
+    if std::env::var("VICTORY_DISABLE_MOVIE_GATE").as_deref() == Ok("1") {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
     let active = frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
         || (frame <= BINK_IDLE_UNTIL_FRAME.load(Acquire)
             && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire));
