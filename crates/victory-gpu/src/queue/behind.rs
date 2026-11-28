@@ -576,7 +576,7 @@ impl Work for Job {
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
         QUEUED.fetch_sub(1, Relaxed);
-        STATS[RUNS].fetch_add(runs, Relaxed);
+        add(RUNS, runs);
         jobs
     }
 
@@ -692,7 +692,7 @@ impl Work for Job {
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
-                STATS[JOINED].fetch_add(1, Relaxed);
+                add(JOINED, 1);
             }
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
@@ -702,7 +702,7 @@ impl Work for Job {
     }
 
     fn ended(why: Ended) {
-        ENDED[why as usize].fetch_add(1, Relaxed);
+        add(STATS.len() + why as usize, 1);
     }
 
     fn go(self, forced: bool) {
@@ -778,7 +778,7 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        add(BUSY, began.elapsed().as_micros() as u64);
     }
 }
 
@@ -799,6 +799,81 @@ static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 /// Since the last frame-rate line, by [`Ended`]: what ended each submission,
 /// or group of them, that was prepared.
 static ENDED: [AtomicU64; Ended::ALL.len()] = [const { AtomicU64::new(0) }; Ended::ALL.len()];
+
+/// Adds to [`STATS`] (below its length) or [`ENDED`] (from it on); with
+/// `VICTORY_AB` (diagnostics) to the phase's counts too, once the phase's
+/// first second is over.
+fn add(i: usize, n: u64) {
+    match STATS.get(i) {
+        Some(stat) => stat.fetch_add(n, Relaxed),
+        None => ENDED[i - STATS.len()].fetch_add(n, Relaxed),
+    };
+    #[cfg(feature = "diagnostics")]
+    phase::add(i, n);
+}
+
+/// Diagnostics: the submitting thread's counts for each phase of `VICTORY_AB`,
+/// which turns switches on and off while the title runs, so that both sides
+/// are measured under the same load.
+#[cfg(feature = "diagnostics")]
+mod phase {
+    use super::{AtomicU64, ENDED, Ended, Instant, OnceLock, Relaxed, STATS};
+
+    /// As [`STATS`] and [`ENDED`], one after the other.
+    static COUNTS: [AtomicU64; STATS.len() + ENDED.len()] = [const { AtomicU64::new(0) }; STATS.len() + ENDED.len()];
+    /// Microseconds since [`epoch`] when the phase began.
+    static BEGAN: AtomicU64 = AtomicU64::new(0);
+
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn now() -> u64 {
+        epoch().elapsed().as_micros() as u64
+    }
+
+    pub(super) fn add(i: usize, n: u64) {
+        // (The frames of a phase's first second are left out, as the
+        // phase's frame times leave them out.)
+        if now().saturating_sub(BEGAN.load(Relaxed)) < 1_000_000 {
+            return;
+        }
+        COUNTS[i].fetch_add(n, Relaxed);
+    }
+
+    /// A phase ended: its counts, and the next begins.
+    pub(super) fn ended(on: &str) {
+        let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64).collect();
+        BEGAN.store(now(), Relaxed);
+        let frames = c[super::PRESENTS].max(1.0);
+        let ended = &c[STATS.len()..];
+        let split: Vec<String> = Ended::ALL
+            .iter()
+            .zip(ended)
+            .filter(|(_, n)| **n > 0.0)
+            .map(|(why, n)| format!("{:.2} {}", n / frames, why.name()))
+            .collect();
+        tracing::info!(
+            "A/B phase of the submitting thread, on [{on}]: {:.0} presents; per frame: that thread worked {:.2} ms, \
+             {:.2} submissions, {:.2} prepared separately, {:.2} joined to the one before; threads of the title \
+             waited {:.2} ms at presents; not joined for: {}",
+            c[super::PRESENTS],
+            c[super::BUSY] / 1000.0 / frames,
+            c[super::RUNS] / frames,
+            ended.iter().sum::<f64>() / frames,
+            c[super::JOINED] / frames,
+            c[super::AT_PRESENT] / 1000.0 / frames,
+            split.join(", ")
+        );
+    }
+}
+
+/// Diagnostics: a phase of `VICTORY_AB` ended, with these switches on.
+#[cfg(feature = "diagnostics")]
+pub(super) fn phase_ended(on: &str) {
+    phase::ended(on);
+}
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -947,7 +1022,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     let jobs = jobs_of(this, lists);
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
-    STATS[RUNS].fetch_add(runs, Relaxed);
+    add(RUNS, runs);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
     LANE.push(queue, jobs);
@@ -1025,12 +1100,12 @@ pub(super) fn present(
     shown: super::Shown,
 ) {
     QUEUED.fetch_add(1, Relaxed);
-    STATS[PRESENTS].fetch_add(1, Relaxed);
+    add(PRESENTS, 1);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    add(AT_PRESENT, began.elapsed().as_micros() as u64);
 }
 
 /// For the frame-rate line.
