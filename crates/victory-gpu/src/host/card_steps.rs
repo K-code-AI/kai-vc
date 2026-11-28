@@ -584,21 +584,116 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Whether what flights write of each range [`holder`] is asked about is found
+/// in one pass over the writers, for all the ranges a submission's steps read
+/// and write at once ([`Writers`]; `VICTORY_CARD_WRITERS_SWEEP=0`: every
+/// writer looked at for each range, as before).
+///
+/// [`holder`] looked at every writer of the flights in the air for each new
+/// place read (a few hundred a frame), and anew behind each copy: every
+/// range each flight declares its shaders write, by host copy, is one.
+/// `planning_bench`, runs each way in turns, medians per frame of what holds
+/// the steps' bytes: 208 us against 242 with 512 writers, 334 against 497
+/// with 1,500, 759 against 1,170 with 4,096. (Writers sorted for each
+/// submission instead, to be found by place, cost more than they saved with
+/// 512.)
+fn writers_sweep() -> bool {
+    crate::toggled!("VICTORY_CARD_WRITERS_SWEEP")
+}
+
+/// Why [`holder`] refuses for a writer.
+const READ_BACK: &str = "a read-back or a value behind a flight is written there";
+const TWO_COPIES: &str = "flights write it through two host copies";
+
+/// What the writers that meet a range, taken in their order, say of where its
+/// bytes are on the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    /// None meets it.
+    Nothing,
+    /// All write it through the host copy of this one (its place).
+    Through(usize),
+    /// Why not.
+    Refused(&'static str),
+}
+
+impl Said {
+    /// And writer `i` of `all`, which meets it.
+    fn and(self, all: &[Writer], i: usize) -> Said {
+        match (self, &all[i].shadow) {
+            (Said::Refused(_), _) => self,
+            (_, None) => Said::Refused(READ_BACK),
+            (Said::Through(j), Some(s)) if all[j].shadow.as_ref().is_none_or(|f| !Arc::ptr_eq(s, f)) => Said::Refused(TWO_COPIES),
+            (Said::Through(_), Some(_)) => self,
+            (Said::Nothing, Some(_)) => Said::Through(i),
+        }
+    }
+}
+
+/// What flights in the air write, as [`holder`] looks for it: in their order,
+/// and what the first `swept` of them say of each range `asked` (sorted),
+/// found in one pass over them. Of writers added later (the destinations of
+/// copies done here) and of ranges not asked for at first, each writer is
+/// looked at.
+struct Writers {
+    all: Vec<Writer>,
+    swept: usize,
+    asked: Vec<((usize, usize), Said)>,
+}
+
+impl Writers {
+    /// `asked`: the ranges that will be asked about; with `sweep` off, none.
+    fn new(all: Vec<Writer>, asked: impl IntoIterator<Item = (usize, usize)>, sweep: bool) -> Self {
+        if !sweep {
+            return Writers { all, swept: 0, asked: Vec::new() };
+        }
+        // (Each once before they are sorted: some ten fills read each.)
+        let mut seen: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> = Default::default();
+        let mut ranges: Vec<(usize, usize)> = asked.into_iter().filter(|r| r.0 < r.1 && seen.insert(*r)).collect();
+        ranges.sort_unstable();
+        let longest = ranges.iter().map(|r| r.1 - r.0).max().unwrap_or(0);
+        let mut asked: Vec<((usize, usize), Said)> = ranges.into_iter().map(|r| (r, Said::Nothing)).collect();
+        for (i, w) in all.iter().enumerate() {
+            // Those that begin before it ends and no further back than the
+            // longest of them from where it begins.
+            let first = asked.partition_point(|(r, _)| r.0.saturating_add(longest) <= w.from);
+            let last = asked.partition_point(|(r, _)| r.0 < w.to);
+            for (r, said) in asked.iter_mut().take(last).skip(first) {
+                if meet(*r, (w.from, w.to)) {
+                    *said = said.and(&all, i);
+                }
+            }
+        }
+        Writers { swept: all.len(), all, asked }
+    }
+
+    fn push(&mut self, writer: Writer) {
+        self.all.push(writer);
+    }
+
+    /// What the writers that meet `[from, to)` say of it.
+    fn said(&self, from: usize, to: usize) -> Said {
+        let (mut said, next) = match self.asked.binary_search_by_key(&(from, to), |a| a.0) {
+            Ok(k) => (self.asked[k].1, self.swept),
+            Err(_) => (Said::Nothing, 0),
+        };
+        for i in next..self.all.len() {
+            if meet((self.all[i].from, self.all[i].to), (from, to)) {
+                said = said.and(&self.all, i);
+            }
+        }
+        said
+    }
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-    let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
-        match (&w.shadow, found) {
-            (None, _) => return Err("a read-back or a value behind a flight is written there"),
-            (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
-            (Some(s), _) => found = Some(s),
-        }
-    }
-    let shadow = match found {
-        Some(s) => s.clone(),
-        None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
+fn holder(writers: &Writers, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    let shadow = match writers.said(from, to) {
+        Said::Refused(why) => return Err(why),
+        Said::Through(i) => writers.all[i].shadow.clone().ok_or(READ_BACK)?,
+        Said::Nothing => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
     if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
@@ -948,9 +1043,12 @@ fn ops_of(
     does: &[Does],
     steps: &[(usize, usize)],
     chosen: &[(usize, u32)],
-    mut writers: Vec<Writer>,
+    writers: Vec<Writer>,
     runs: &[&HostList],
 ) -> Result<Planned, &'static str> {
+    // What is asked of them: what the steps read, and what copies write.
+    let asked = chosen.iter().filter_map(|&(i, _)| reads_writes(&does[i])).flat_map(|(r, w)| [r, w]);
+    let mut writers = Writers::new(writers, asked, writers_sweep());
     let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
     let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
     // Some 2,800 fills a frame, of a few hundred places: what holds each
@@ -1600,8 +1698,138 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
-        assert!(holder(&writers, 104, 120).is_err());
+        for index in [false, true] {
+            let writers = Writers::new(vec![Writer { shadow: None, from: 100, to: 108, copy: false }], [(104, 120)], index);
+            assert!(holder(&writers, 104, 120).is_err());
+        }
+    }
+
+    /// One pass over the writers says of each range asked for what each
+    /// writer looked at in turn does: of ranges that writers overlap, only
+    /// touch, hold whole or lie in, empty writers, one over everything, and
+    /// writers added behind the pass and ranges not asked for at first.
+    #[test]
+    fn one_pass_over_the_writers_says_what_each_in_turn_does() {
+        let mut seed = 99u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 8) % n) as usize
+        };
+        let writer = |from: usize, to: usize| Writer { shadow: None, from, to, copy: false };
+        let (mut met, mut apart) = (0, 0);
+        for round in 0..300 {
+            let n = random(60);
+            let mut all: Vec<Writer> = (0..n)
+                .map(|_| {
+                    let from = random(1000);
+                    writer(from, from + random(40))
+                })
+                .collect();
+            if round % 3 == 0 {
+                all.push(writer(0, 2000));
+            }
+            // Ends that touch, side by side.
+            all.push(writer(500, 520));
+            all.push(writer(520, 540));
+            let asked: Vec<(usize, usize)> = (0..100)
+                .map(|k| {
+                    let from = if k % 7 == 0 { [480, 500, 519, 520, 540][k % 5] } else { random(1050) };
+                    (from, from + random(if k % 13 == 0 { 600 } else { 60 }))
+                })
+                .collect();
+            let mut swept = Writers::new(all.iter().map(|w| writer(w.from, w.to)).collect(), asked.iter().copied(), true);
+            let mut each = Writers::new(all, [], false);
+            for k in 0..150 {
+                if k % 50 == 49 {
+                    let from = random(1000);
+                    swept.push(writer(from, from + 30));
+                    each.push(writer(from, from + 30));
+                }
+                let (from, to) = match asked.get(k) {
+                    Some(&r) => r,
+                    None => {
+                        let from = random(1050);
+                        (from, from + random(60))
+                    }
+                };
+                let wanted = if each.all.iter().any(|w| meet((w.from, w.to), (from, to))) {
+                    met += 1;
+                    Said::Refused(READ_BACK)
+                } else {
+                    apart += 1;
+                    Said::Nothing
+                };
+                assert_eq!(each.said(from, to), wanted, "[{from}, {to})");
+                assert_eq!(swept.said(from, to), wanted, "[{from}, {to}) in one pass");
+            }
+        }
+        assert!(met > 5000 && apart > 5000, "{met} {apart}");
+    }
+
+    /// [`holder`] answers the same after one pass over the writers as when it
+    /// looks at each: the host copy, or why none, among writers through three
+    /// host copies and none, and a copy's destination added behind the pass.
+    #[test]
+    fn the_holder_is_the_same_after_one_pass() {
+        if host().is_none() {
+            return; // no host GPU
+        }
+        const LEN: usize = 64 << 10;
+        let memory = vec![0u8; 4 * LEN];
+        let start = (memory.as_ptr() as usize).next_multiple_of(LEN);
+        for b in 0..3 {
+            crate::shadow::register(0x7e57_0000 + b, (start + b * LEN) as u64, LEN as u64);
+        }
+        let copies: Vec<Arc<Shadow>> = (0..3).map(|b| crate::shadow::find((start + b * LEN) as u64, 64).unwrap()).collect();
+        let mut seed = 7u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 8) % n) as usize
+        };
+        let (mut found, mut refused) = (0, 0);
+        for _ in 0..200 {
+            let all: Vec<(Option<usize>, usize, usize)> = (0..random(80))
+                .map(|_| {
+                    let b = random(3);
+                    let from = start + b * LEN + random(LEN as u32 - 512);
+                    let shadow = match random(4) {
+                        0 => None,
+                        1 => Some((b + 1) % 3),
+                        _ => Some(b),
+                    };
+                    (shadow, from, from + 1 + random(3000))
+                })
+                .collect();
+            let asked: Vec<(usize, usize)> = (0..50)
+                .map(|_| {
+                    let from = start + random(3 * LEN as u32 - 600);
+                    (from, from + 1 + random(500))
+                })
+                .collect();
+            let writer = |&(s, from, to): &(Option<usize>, usize, usize)| Writer { shadow: s.map(|s| copies[s].clone()), from, to, copy: false };
+            let mut swept = Writers::new(all.iter().map(writer).collect(), asked.iter().copied(), true);
+            let mut each = Writers::new(all.iter().map(writer).collect(), [], false);
+            for (k, &(from, to)) in asked.iter().enumerate() {
+                // A copy done here, behind the pass.
+                if k == 25 {
+                    let added = (Some(random(3)), from, to + 100);
+                    swept.push(writer(&added));
+                    each.push(writer(&added));
+                }
+                let answer = |w: &Writers| holder(w, from, to).map(|s| Arc::as_ptr(&s) as usize);
+                let wanted = answer(&each);
+                if wanted.is_ok() {
+                    found += 1;
+                } else {
+                    refused += 1;
+                }
+                assert_eq!(answer(&swept), wanted, "[{from:#x}, {to:#x})");
+            }
+        }
+        assert!(found > 1000 && refused > 1000, "{found} {refused}");
+        for b in 0..3 {
+            crate::shadow::unregister(0x7e57_0000 + b, (start + b * LEN) as u64);
+        }
     }
 
     /// Reads are all before writes, between two buffers and within one, and
