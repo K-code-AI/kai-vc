@@ -1417,7 +1417,7 @@ pub(crate) struct HostList {
     /// submission, in `prelude`. Holding the copies keeps every texture the
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
-    states: Mutex<States>,
+    states: Mutex<StateBook>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -1641,6 +1641,40 @@ type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
 >;
+
+#[derive(Default)]
+struct StateBook {
+    map: States,
+    aliases: crate::alias_rt::ListAliases,
+}
+
+fn aliasing_barrier(texture: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                // SAFETY: borrowed pointer held alive by `StateBook` for the command list lifetime.
+                pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
+            }),
+        },
+    }
+}
+
+fn alias_discard_state(flags: u32) -> Option<u32> {
+    const ALLOW_RENDER_TARGET: u32 = 0x1;
+    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+    const RENDER_TARGET: u32 = 0x4;
+    const DEPTH_WRITE: u32 = 0x10;
+    if flags & ALLOW_RENDER_TARGET != 0 {
+        Some(RENDER_TARGET)
+    } else if flags & ALLOW_DEPTH_STENCIL != 0 {
+        Some(DEPTH_WRITE)
+    } else {
+        None
+    }
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -7147,6 +7181,7 @@ impl HostList {
         self.leave_mesh();
         self.twins_to_depth();
         self.textures_back();
+        self.aliased_rts_common();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -7280,7 +7315,11 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            book.map.clear();
+            book.aliases.clear();
+        }
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7425,26 +7464,137 @@ impl HostList {
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).map.is_empty()
+    }
+
+    fn transition_aliased(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<u32> {
+        const COMMON: u32 = 0;
+        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400 | 0x1000;
+        let wanted = legal_for(copy.flags(), wanted);
+        let is_write = wanted & WRITE_STATES != 0;
+        let extent = copy.alias_extent.as_ref()?;
+        let mut retire_barriers = Vec::new();
+        let (takeover, before, prev_tracked) = {
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let takeover = book.aliases.record_use(copy, is_write);
+            if takeover {
+                for (&other_key, (_, other_last, other_copy)) in book.map.iter_mut() {
+                    if other_key != key
+                        && *other_last != COMMON
+                        && other_copy.alias_extent.as_ref().is_some_and(|e| e.overlaps(extent))
+                    {
+                        retire_barriers.push(transition(
+                            &other_copy.texture,
+                            D3D12_RESOURCE_STATES(*other_last as i32),
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ));
+                        *other_last = COMMON;
+                    }
+                }
+            }
+            let (before, prev_tracked) = match book.map.entry(key) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert((COMMON, wanted, copy.clone()));
+                    self.changed_something();
+                    (COMMON, None)
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    let prev = std::mem::replace(&mut o.get_mut().1, wanted);
+                    if prev != wanted || takeover {
+                        self.changed_something();
+                    }
+                    (prev, (prev != wanted).then_some(prev))
+                }
+            };
+            (takeover, before, prev_tracked)
+        };
+
+        // SAFETY: open command list and live resources held in `self.states`.
+        unsafe {
+            if !retire_barriers.is_empty() {
+                self.list.ResourceBarrier(&retire_barriers);
+            }
+            if takeover {
+                self.list.ResourceBarrier(&[aliasing_barrier(&copy.texture)]);
+            }
+            if takeover && is_write && let Some(discard_state) = alias_discard_state(copy.flags()) {
+                if before != discard_state {
+                    self.list.ResourceBarrier(&[transition(
+                        &copy.texture,
+                        D3D12_RESOURCE_STATES(before as i32),
+                        D3D12_RESOURCE_STATES(discard_state as i32),
+                    )]);
+                }
+                self.list.DiscardResource(&copy.texture, None);
+                if discard_state != wanted {
+                    self.list.ResourceBarrier(&[transition(
+                        &copy.texture,
+                        D3D12_RESOURCE_STATES(discard_state as i32),
+                        D3D12_RESOURCE_STATES(wanted as i32),
+                    )]);
+                }
+            } else if before != wanted {
+                self.list.ResourceBarrier(&[transition(
+                    &copy.texture,
+                    D3D12_RESOURCE_STATES(before as i32),
+                    D3D12_RESOURCE_STATES(wanted as i32),
+                )]);
+            }
+        }
+        prev_tracked
+    }
+
+    /// Transitions any still-active aliased RT back to `COMMON` before closing
+    /// the command list so cross-list handoffs always start from `COMMON`.
+    fn aliased_rts_common(&self) {
+        const COMMON: u32 = 0;
+        let mut barriers = Vec::new();
+        {
+            let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, last, copy) in book.map.values_mut() {
+                if copy.alias_extent.is_some() && *last != COMMON {
+                    barriers.push(transition(
+                        &copy.texture,
+                        D3D12_RESOURCE_STATES(*last as i32),
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                    *last = COMMON;
+                }
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: open command list and live aliased textures held in `self.states`.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
+    /// Aliased reserved targets always record their own retirement, aliasing,
+    /// transition, and discard barriers inline, returning `None`.
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
+        if copy.alias_extent.is_some() {
+            self.transition_aliased(&copy, wanted);
+            return None;
+        }
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let aliased_rt = copy.aliased_rt;
         let wanted = legal_for(copy.flags(), wanted);
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match book.map.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -7457,27 +7607,27 @@ impl HostList {
                 }
                 (before != wanted).then_some((texture, before))
             }
-        };
-        drop(states);
-        // An aliased transient RT/DS/UAV transitioning into a write state
-        // requires an aliasing barrier to flush/invalidate prior tile metadata.
-        const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400;
-        if aliased_rt && out.is_some() && wanted & WRITE_STATES != 0 {
-            let barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                        pResourceBefore: std::mem::ManuallyDrop::new(None),
-                        // SAFETY: borrowed pointer held alive by `self.states`.
-                        pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
-                    }),
-                },
-            };
-            // SAFETY: open command list and live aliased reserved texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
-        out
+    }
+
+    /// Moves a title texture's host copy to `wanted` and emits any required
+    /// barriers directly into this list, returning the prior tracked state
+    /// when a state change occurred (used by `crate::texture::alias`).
+    pub(crate) fn transition_and_record(&self, resource: crate::object::This, wanted: u32) -> Option<u32> {
+        let copy = crate::resource::host_copy(resource)?;
+        if copy.alias_extent.is_some() {
+            return self.transition_aliased(&copy, wanted);
+        }
+        let (texture, before) = self.transition(resource, wanted)?;
+        let state = legal_state(texture, wanted);
+        let barrier = transition(
+            texture,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(state as i32),
+        );
+        // SAFETY: an open list and a live texture.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        Some(before)
     }
 
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
@@ -7485,10 +7635,14 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if copy.alias_extent.is_some() {
+            self.transition_aliased(copy, wanted);
+            return;
+        }
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        let mut book = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let before = match book.map.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
                 None
@@ -7498,7 +7652,7 @@ impl HostList {
                 (before != wanted).then_some(before)
             }
         };
-        drop(states);
+        drop(book);
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -7753,7 +7907,9 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book_guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let book = &mut *book_guard;
+        let states = &book.map;
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         if twins.is_empty() && uploads.is_empty() && states.is_empty() {
             return None;
@@ -7818,17 +7974,7 @@ impl HostList {
             // card holds of that one is done with before the first upload
             // into this one.
             if *first_upload && crate::pool::is_pooled(&copy.texture) {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: a borrowed pointer the barrier never releases.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
+                aliasing.push(aliasing_barrier(&copy.texture));
             }
             let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
             if real != COPY_DEST {
@@ -7839,19 +7985,31 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
-        for (_, _, copy) in states.values() {
-            if copy.aliased_rt {
-                aliasing.push(D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                            pResourceBefore: std::mem::ManuallyDrop::new(None),
-                            // SAFETY: borrowed pointer held alive by `states`.
-                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
-                        }),
-                    },
-                });
+        // Aliased reserved RTs whose physical tiles were last used on the queue
+        // by a different alias need an aliasing barrier (and DiscardResource on
+        // first write) before the list activates them from `COMMON`.
+        let mut alias_discard_in = Vec::new();
+        let mut alias_discards: Vec<&ID3D12Resource> = Vec::new();
+        let mut alias_discard_out = Vec::new();
+        for (copy, first_is_write) in book.aliases.entry() {
+            let Some(extent) = copy.alias_extent.as_ref() else {
+                continue;
+            };
+            if crate::alias_rt::check_takeover(extent, copy.serial) {
+                aliasing.push(aliasing_barrier(&copy.texture));
+                if *first_is_write
+                    && let Some(discard_state) = alias_discard_state(copy.flags())
+                {
+                    let ds = host_state(discard_state);
+                    alias_discard_in.push(transition(&copy.texture, D3D12_RESOURCE_STATE_COMMON, ds));
+                    alias_discards.push(&copy.texture);
+                    alias_discard_out.push(transition(&copy.texture, ds, D3D12_RESOURCE_STATE_COMMON));
+                }
+            }
+        }
+        for copy in book.aliases.order() {
+            if let Some(extent) = copy.alias_extent.as_ref() {
+                crate::alias_rt::set_owner(extent, copy.serial);
             }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
@@ -7861,7 +8019,12 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         let detiles: Vec<_> = self.deferred().detiles.clone();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && detiles.is_empty()
+            && aliasing.is_empty()
+        {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -7884,6 +8047,13 @@ impl HostList {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
+                }
+                if !alias_discard_in.is_empty() {
+                    list.ResourceBarrier(&alias_discard_in);
+                    for tex in &alias_discards {
+                        list.DiscardResource(*tex, None);
+                    }
+                    list.ResourceBarrier(&alias_discard_out);
                 }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
@@ -7977,7 +8147,7 @@ impl HostList {
                 return false;
             }
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).map.is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
