@@ -4263,8 +4263,17 @@ fn joins_asked() -> (usize, usize) {
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
     let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
-        return (if on { 8 } else { 1 }, lists);
+    let parts = match crate::ab::pick("VICTORY_JOIN_PARTS") {
+        Some(on) => if on { 8 } else { 1 },
+        None => parts,
+    };
+    // Diagnostics: with `VICTORY_AB` naming `VICTORY_JOIN_WIDE`, the caps are
+    // raised in its phases, to measure what they cost and what larger joins
+    // cost (lists held, landings, flights in the air) under the same load.
+    // (A release build takes larger caps from the two variables.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_WIDE") == Some(true) {
+        return (if parts > 1 { parts.max(32) } else { 1 }, lists.max(1024));
     }
     (parts, lists)
 }
@@ -4273,9 +4282,9 @@ fn joins_asked() -> (usize, usize) {
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> Result<(), Unjoinable> {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
-        return false;
+        return Err(Unjoinable::Writes);
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -4286,7 +4295,21 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    match blocked_by(&joined, next, false) {
+        None => Ok(()),
+        Some(_) => Err(Unjoinable::Reads),
+    }
+}
+
+/// Why [`joinable`] refused a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unjoinable {
+    /// What is done on the CPU for it writes title memory ([`Step::Copy`],
+    /// [`Step::Run`]).
+    Writes,
+    /// What is done on the CPU for it reads what the parts ahead give their
+    /// shaders, write back or write when they are done.
+    Reads,
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.

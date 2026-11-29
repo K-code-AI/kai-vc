@@ -1135,11 +1135,21 @@ extern "system" fn present(
 fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
+    // The switches on in the phase that ended, if one did.
+    let ended: std::cell::RefCell<Option<Vec<String>>> = Default::default();
     crate::ab::presented(|switch, was, will| {
+        let mut ended = ended.borrow_mut();
+        let on = ended.get_or_insert_with(Vec::new);
+        if was {
+            on.push(switch.to_owned());
+        }
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
         }
     });
+    if let Some(on) = ended.into_inner() {
+        behind::phase_ended(&on.join(" "));
+    }
 }
 
 /// The frame a present shows, the title's resource it shows, and whether
