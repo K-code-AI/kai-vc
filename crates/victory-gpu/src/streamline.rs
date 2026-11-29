@@ -687,6 +687,29 @@ fn line_asked() -> bool {
     on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
 }
 
+/// Streamline's own render-sync asks the frame generation plugin for its dynamic
+/// parameters about once a frame, and the call is refused for the whole run
+/// (`status 1`): 1,163 identical ERROR lines in the run of 2026-11-29, about 30 a
+/// second. They say the same thing every time, they bury every other error in the
+/// log, and they cost a line of the run's writing at that rate. The first is told
+/// as it is; after that the message is only counted, and the count is told every
+/// 500th time. `VICTORY_MFG_QUIET=0` goes back to telling every one.
+fn mfg_repeat(text: &str) -> Option<String> {
+    if !text.contains("setDynamicMFGParams failed") {
+        return Some(String::new());
+    }
+    static QUIET: OnceLock<bool> = OnceLock::new();
+    if !*QUIET.get_or_init(|| std::env::var_os("VICTORY_MFG_QUIET").is_none_or(|v| v != "0")) {
+        return Some(String::new());
+    }
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    match SEEN.fetch_add(1, Relaxed) + 1 {
+        1 => Some(" (its repeats are counted, not told; VICTORY_MFG_QUIET=0 tells every one)".to_owned()),
+        n if n % 500 == 0 => Some(format!(" ({n} times this run)")),
+        _ => None,
+    }
+}
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -698,9 +721,11 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let noise = text.contains("since it is was not requested by the host");
     match kind {
         abi::LOG_ERROR => {
-            tracing::error!(target: "streamline", "{text}");
             if text.contains("NGX evaluate feature failed") {
                 ngx_evaluate_failed(text);
+            }
+            if let Some(note) = mfg_repeat(&text) {
+                tracing::error!(target: "streamline", "{text}{note}");
             }
         }
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
