@@ -669,8 +669,69 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         drop(object);
         return;
     }
+    // Inside a [`Retiring`]: kept by this thread until it ends.
+    let mut object = Some(object);
+    let _ = RETIRING.try_with(|r| {
+        if let Some(held) = r.borrow_mut().as_mut()
+            && let Some(object) = object.take()
+        {
+            held.push((started, Retired::Resource(object)));
+        }
+    });
+    let Some(object) = object else { return };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+thread_local! {
+    /// What [`retire_resource`] took inside this thread's [`Retiring`], for
+    /// [`RETIRED`] when it ends (`None`: outside one).
+    static RETIRING: std::cell::RefCell<Option<Vec<(u64, Retired)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether descriptor slots' old resources go to [`RETIRED`] in one go per
+/// draw's tables ([`Retiring`]; `VICTORY_RETIRE_BATCH=0`: one at a time, as
+/// before). A table made afresh retires what each of its dynamic slots
+/// showed before (the slots go round), 20,000 resources a frame, each under
+/// [`RETIRED`]'s lock, which all the translating threads share: in the
+/// translation bench (`crate::list` `bench`) 15 % of the threads' time went
+/// to that lock, most of it waiting.
+fn retire_batch() -> bool {
+    crate::toggled!("VICTORY_RETIRE_BATCH")
+}
+
+/// While it lives, the resources this thread retires ([`retire_resource`])
+/// are kept, and given to [`RETIRED`] at its end under one lock, each with
+/// the submission count it was retired at: they are dropped as late as
+/// before, or a little later.
+pub(crate) struct Retiring(bool);
+
+impl Retiring {
+    pub(crate) fn begin() -> Retiring {
+        if !retire_batch() {
+            return Retiring(false);
+        }
+        let began = RETIRING.try_with(|r| {
+            let mut r = r.borrow_mut();
+            // (Not inside another: that one gives them over.)
+            r.is_none().then(|| *r = Some(Vec::new())).is_some()
+        });
+        Retiring(began.unwrap_or(false))
+    }
+}
+
+impl Drop for Retiring {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let held = RETIRING.try_with(|r| r.borrow_mut().take()).ok().flatten().unwrap_or_default();
+        if held.is_empty() {
+            return;
+        }
+        RETIREMENTS[1].fetch_add(held.len() as u64, Ordering::Relaxed);
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(held);
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -1361,6 +1422,67 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
             ));
         }
         Ok(adapter)
+    }
+}
+
+#[cfg(test)]
+mod retiring_tests {
+    use super::*;
+
+    /// Inside a `Retiring` what is retired is held by the thread (alive),
+    /// and goes to the shared line at its end with the count it was retired
+    /// at; nested ones leave it to the outer one; outside, at once.
+    #[test]
+    fn a_draws_retirements_go_over_together() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        if !retire_batch() || bury_lag() == 0 {
+            eprintln!("batching off; skipped");
+            return;
+        }
+        let buffer = || {
+            let mut r: Option<ID3D12Resource> = None;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            // SAFETY: valid descriptions.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r)
+                    .unwrap()
+            };
+            r.unwrap()
+        };
+        let held = || RETIRING.with(|r| r.borrow().as_ref().map(Vec::len));
+        let (a, b, c) = (buffer(), buffer(), buffer());
+        let watched = a.clone();
+        {
+            let _outer = Retiring::begin();
+            assert_eq!(held(), Some(0));
+            retire_resource(a);
+            {
+                let _inner = Retiring::begin();
+                retire_resource(b);
+            }
+            assert_eq!(held(), Some(2), "the inner one leaves them to the outer");
+            assert!(references(&watched) >= 2, "held, not dropped");
+            let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
+            assert!(RETIRING.with(|r| r.borrow().as_ref().unwrap().iter().all(|(at, _)| *at <= started)));
+        }
+        assert_eq!(held(), None);
+        assert!(references(&watched) >= 2, "in the shared line now, still alive");
+        retire_resource(c);
+        assert_eq!(held(), None, "outside: at once");
     }
 }
 
@@ -11265,7 +11387,7 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
+        let [dropped, dropped_left_out, dropped_no_pipeline, dropped_bind] = crate::draw::take_dropped().map(|n| n as f64 / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11650,7 +11772,8 @@ impl Meter {
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                 dropped {dropped:.0} ({dropped_no_pipeline:.0} without a host pipeline, {making} being made; \
+                 {dropped_bind:.0} that could not be bound; {dropped_left_out:.0} left out on purpose) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \

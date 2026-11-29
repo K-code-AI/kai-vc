@@ -172,6 +172,20 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+#[cfg(test)]
+impl VertexView {
+    pub(crate) fn new(address: u64, size: u32, stride: u32) -> Self {
+        VertexView { address, size, stride }
+    }
+}
+
+#[cfg(test)]
+impl IndexView {
+    pub(crate) fn new(address: u64, size: u32, format: u32) -> Self {
+        IndexView { address, size, format }
+    }
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
@@ -737,12 +751,9 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
-
-/// Draws run on the host so far.
+/// Draws run on the host so far (`crate::counts`).
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DRAWN)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -766,13 +777,32 @@ fn sample_mask_on() -> bool {
 /// The draws dropped since [`take_dropped`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn dropped_now() -> u64 {
-    DROPPED.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DROPPED)
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
-/// (no host pipeline) since the last call.
-pub(crate) fn take_dropped() -> u64 {
-    DROPPED.swap(0, Ordering::Relaxed)
+/// since the last call: all, and of them those whose pipeline is left out on
+/// purpose, those without a host pipeline (being made or refused), and those
+/// that could not be bound (a descriptor table without room, a root view
+/// without a view, an index buffer not found, and the like).
+pub(crate) fn take_dropped() -> [u64; 4] {
+    use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, take};
+    [take(DROPPED), take(DROPPED_LEFT_OUT), take(DROPPED_NO_PIPELINE), take(DROPPED_BIND)]
+}
+
+/// Counts a draw or dispatch not run: why, as `crate::pipeline::host_missing`
+/// says (true: left out on purpose, false: no host pipeline, `None`: it
+/// could not be bound).
+fn count_dropped(missing: Option<bool>) {
+    crate::counts::add(crate::counts::DROPPED, 1);
+    crate::counts::add(
+        match missing {
+            Some(true) => crate::counts::DROPPED_LEFT_OUT,
+            Some(false) => crate::counts::DROPPED_NO_PIPELINE,
+            None => crate::counts::DROPPED_BIND,
+        },
+        1,
+    );
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -1323,7 +1353,6 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// bake draw), their loops' nanoseconds by kind, and the passes that stopped
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -1334,11 +1363,9 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
+/// Dispatches run on the host so far (`crate::counts`).
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    crate::counts::total(crate::counts::DISPATCHED)
 }
 
 /// What a render target or depth view of the host is made from: the host
@@ -4159,13 +4186,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(Some(true));
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(Some(true));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4178,7 +4205,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This).or(Some(false)));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4194,7 +4221,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(None);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4230,7 +4257,7 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(crate::counts::DISPATCHED, 1);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && ![x, y, z].contains(&0)
@@ -4909,7 +4936,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::counts::add(crate::counts::DRAWN, 1);
                     true
                 }
                 Err(_) => false,
@@ -4918,7 +4945,7 @@ impl State {
             false
         };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5039,6 +5066,8 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        // What the dynamic slots showed before goes to be dropped in one go.
+        let _retiring = crate::host::Retiring::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -5401,10 +5430,10 @@ impl State {
                 viewports(list, &self.viewports);
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5584,10 +5613,10 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_dropped(crate::pipeline::host_missing(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5994,9 +6023,9 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DISPATCHED, 1);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::DRAWN, 1);
         }
         true
     }
@@ -6787,6 +6816,24 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dropped_tests {
+    /// Each drop counts once in all, and once under its reason.
+    #[test]
+    fn a_drop_counts_under_its_reason() {
+        use crate::counts::{DROPPED, DROPPED_BIND, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, total};
+        let before = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        super::count_dropped(Some(true));
+        super::count_dropped(Some(false));
+        super::count_dropped(Some(false));
+        super::count_dropped(None);
+        let after = [DROPPED, DROPPED_LEFT_OUT, DROPPED_NO_PIPELINE, DROPPED_BIND].map(total);
+        // (Other tests may drop draws meanwhile: at least these.)
+        let d: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+        assert!(d[0] >= 4 && d[1] >= 1 && d[2] >= 2 && d[3] >= 1, "{d:?}");
     }
 }
 
