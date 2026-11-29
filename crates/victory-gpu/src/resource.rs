@@ -2765,6 +2765,32 @@ fn empty_working_set() -> bool {
     unsafe { K32EmptyWorkingSet(windows_sys::Win32::System::Threading::GetCurrentProcess()) != 0 }
 }
 
+/// Looks of [`let_go_idle`] that took the card's rule though the PC's memory
+/// was tight ([`card_rule_first`]).
+#[cfg(windows)]
+pub(crate) static CARD_FIRST_LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a look of [`let_go_idle`] takes the card's rule (`card`:
+/// `crate::host::vram_keep_below`'s idle time and the bytes that are to go)
+/// although the PC's own memory is tight (`host_idle`,
+/// `crate::residency::host_texture_idle_ms`): when the card's rule wants
+/// bytes gone, that is with the card's use at 2 % of the budget under the
+/// texture queue's line or over it.
+///
+/// The PC's rule takes only copies whose title memory is unmapped and never
+/// asked the card's. On a PC of 32 GB it holds for the whole play (under
+/// 8 GiB free from the first world frame on), so mapped textures idle for
+/// minutes were never let go: the card stayed about 1 GB over the line and
+/// past the system's budget for whole runs (11,062 MB in use of 10,848 MB,
+/// "no room, new textures wait" at every look, 2026-11-29, ray tracing on),
+/// and the system moves the card's memory into the PC's then. The card's
+/// rule takes the longest idle first, unmapped ones among them.
+/// `on`: `VICTORY_SWEEP_CARD_FIRST` is not `0`.
+#[cfg(any(windows, test))]
+fn card_rule_first(host_idle: Option<u64>, card: Option<(u64, u64)>, on: bool) -> bool {
+    on && host_idle.is_some() && card.is_some_and(|(_, most)| most != u64::MAX && most > 0)
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2818,6 +2844,32 @@ pub(crate) fn let_go_idle() {
     // 8 GiB): a mapped, hot texture keeps the full cache.
     // (A flush also takes copies whose title memory is still mapped.)
     let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
+    // With the card over the texture queue's line the card's rule goes first
+    // ([`card_rule_first`]).
+    let card_rule = match memory {
+        Some([budget, used, ..]) if keep => {
+            // (As weighed below.)
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            Some(crate::host::vram_keep_below(budget, used, room_line(budget)))
+        }
+        _ => None,
+    };
+    static CARD_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let card_first = *CARD_FIRST.get_or_init(|| std::env::var_os("VICTORY_SWEEP_CARD_FIRST").is_none_or(|v| v != "0"));
+    let host_idle = if card_rule_first(host_idle, card_rule, card_first) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the card is over the texture queue's line while the PC's memory is tight: idle textures go by the card's rule                  at such looks, not only those whose title memory is unmapped (VICTORY_SWEEP_CARD_FIRST=0: only those, as before)"
+            )
+        });
+        CARD_FIRST_LOOKS.fetch_add(1, Relaxed);
+        None
+    } else {
+        host_idle
+    };
     let (idle_ms, most) = match host_idle {
         Some(ms) => (ms, u64::MAX),
         None => match memory {
@@ -6090,6 +6142,27 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    /// With the PC's memory tight, a look takes the card's rule when that rule
+    /// wants bytes gone (the card at 2 % under the texture queue's line or over
+    /// it), and the PC's rule otherwise; never with the switch off, with enough
+    /// PC memory (the card's rule is the one taken anyway) or without the
+    /// card's numbers.
+    #[test]
+    fn the_cards_rule_goes_first_over_the_line_with_the_pcs_memory_tight() {
+        const MB: u64 = 1 << 20;
+        // 2026-11-29, ray tracing on: 11,840 MB weighed against a line of 10,080 MB of 10,848.
+        let over = crate::host::vram_keep_below(10848 * MB, 11840 * MB, 10080 * MB);
+        assert!(over.1 != u64::MAX && over.1 >= 1760 * MB);
+        assert!(card_rule_first(Some(1_000), Some(over), true));
+        assert!(!card_rule_first(Some(1_000), Some(over), false));
+        assert!(!card_rule_first(None, Some(over), true));
+        assert!(!card_rule_first(Some(1_000), None, true));
+        // Well under the line the card's rule lets nothing go: the PC's rule stays.
+        let under = crate::host::vram_keep_below(10848 * MB, 8000 * MB, 10080 * MB);
+        assert_eq!(under.1, u64::MAX);
+        assert!(!card_rule_first(Some(5_000), Some(under), true));
     }
 
     /// A copy of title memory fits while the use with it stays at the texture queue's line.

@@ -11430,6 +11430,16 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < effective { "room" } else { "no room, new textures wait" }
                     );
+                    // Both of the system's groups at the same look (the PC's shared memory was
+                    // said only when the budget moved), and the looks that took the card's rule
+                    // with the PC's memory tight (`crate::resource::card_rule_first`).
+                    if let Some(h) = host() {
+                        h.log_video_memory("with the texture queue's room");
+                    }
+                    tracing::info!(
+                        "looks for textures to let go that took the card's rule while the PC's memory was tight, since the start: {}                          (VICTORY_SWEEP_CARD_FIRST=0: none)",
+                        crate::resource::CARD_FIRST_LOOKS.load(Ordering::Relaxed)
+                    );
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
                 let [allow, explicit, no_memory, allowance_off, filled, whole] =
