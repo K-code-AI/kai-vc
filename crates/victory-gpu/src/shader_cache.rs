@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 33] = [
+const KEYED: [&str; 36] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -57,6 +57,9 @@ const KEYED: [&str; 33] = [
     "VICTORY_LDS_LAST_RESORT",
     "VICTORY_WAVE_WIDE_FALLBACK",
     "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+    "VICTORY_WAVE_FOLDED",
+    "VICTORY_WAVE_FOLDED_ONLY",
+    "VICTORY_WAVE_FOLDED_SKIP",
     "VICTORY_F16_NEAREST",
     "VICTORY_FILTER_3D",
     "VICTORY_HELPER_OWN",
@@ -104,7 +107,10 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a translation ([`KEYED`]).
+        // So are the switches that pick the form of a translation
+        // ([`KEYED`]): without them here a run with `VICTORY_WAVE_WIDE=0`
+        // was served the translations an earlier run of the same executable
+        // had cached with the switch unset.
         for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
