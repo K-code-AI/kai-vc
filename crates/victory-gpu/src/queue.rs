@@ -1493,7 +1493,13 @@ fn frame_ends() {
         }
     });
     if let Some(on) = ended.into_inner() {
-        behind::phase_ended(&on.join(" "));
+        // `behind::phase_ended` went with the phase machinery this fork's
+        // present queue had, and the merge of upstream's 1,246 commits took the
+        // module's half out while this call stayed. The fact is still worth a
+        // line - it is what says which switches were live in the frames a
+        // measurement covers - so it is told here rather than through a module
+        // that no longer keeps one.
+        tracing::info!(switches = %on.join(" "), "an A/B phase ended with these switches on");
     }
 }
 
