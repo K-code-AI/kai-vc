@@ -3174,11 +3174,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
+    // The candidates are picked under the table's lock (a texture leaves the
+    // table before it is freed, under this lock: `Drop for Resource`) and
+    // pinned, and the table is let go before any of their slots is touched.
+    // Held on, it closed a ring of three locks: this thread waited for a
+    // slot's lock (`evict_slots` -> `texture_slot_evicted`) under the table,
+    // a view mirror (`HostHeap::mirror_inner`) waited under that slot's lock
+    // for the placed textures (`texture_at`), and a list thread that held
+    // those waited for this table to add the texture it was making
+    // (`hand_out_resource`). Presents stopped for good and the title's
+    // watchdog ended the run 30 s later (+0x23cf683; the stacks of a stall
+    // on an RTX 4070 Ti, main 568c5e5).
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    let mut pinned: std::collections::HashMap<usize, Held> = std::collections::HashMap::new();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -3196,11 +3206,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
+            // (One being released already is left to its release.)
+            && crate::object::add_ref_alive(at as This)
         {
+            pinned.insert(at, Held(at as This));
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
+    drop(all);
     if copies.is_empty() {
         return (0, 0);
     }
@@ -3218,7 +3232,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {
-        // SAFETY: as above (the table is held).
+        // SAFETY: pinned above (`pinned`), alive until the end of this call.
         let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
@@ -3257,7 +3271,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
         }
     }
-    drop(all);
+    // (Let go with no lock held: a last reference takes the table again.)
+    drop(pinned);
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
