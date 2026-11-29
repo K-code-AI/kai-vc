@@ -9,6 +9,7 @@
 #   play --warmup 90                     play 90 s, then restart into what was made
 #   play --keep-settings                 leave the F1 menu's file alone
 #   play --fast                          540p inside and DLSS performance instead
+#   play --lean                          grow memory windows instead of remaking them
 #   play -- --series-x --fps 60          other arguments; see below
 #
 # It writes the F1 menu's file (victory-settings.txt) before starting, because
@@ -220,9 +221,10 @@ while [ $# -gt 0 ]; do
     --no-verdict) NOVERDICT=1; shift ;;
     --keep-settings) KEEP_SETTINGS=1; shift ;;
     --fast) FAST=1; shift ;;
+    --lean) LEAN=1; shift ;;
     --warmup) WARMUP=${2:-90}; shift 2 ;;
     --) shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -300,6 +302,18 @@ if [ -n "${WARMUP:-}" ]; then
   say "warm-up  : the layer plays $WARMUP s, then restarts into what it made."
 else
   export VICTORY_WARMUP_PRELOAD=${VICTORY_WARMUP_PRELOAD:-1}
+fi
+# Upstream's #2910: a window over title memory covers only the 4 MiB block it
+# was made for and grows when more is asked for (`VICTORY_WINDOW_GROW`, off by
+# default here as upstream ships it). With their fix it took the memory the PC
+# shares with the card from 7.6 GB to 5.8 GB in the same scene at the same frame
+# rate, on an RTX 4070 Ti with 32 GB. On this card the shared memory is the
+# scarce thing, so it is worth measuring here - hence a switch rather than a
+# default: nothing says their number is ours, and a run with it on is comparable
+# against the last one with `play --verdict`.
+if [ -n "${LEAN:-}" ]; then
+  export VICTORY_WINDOW_GROW=1
+  say "lean     : windows over title memory grow instead of being remade (#2910)."
 fi
 
 "$w" "$EXE" "${args[@]}"
