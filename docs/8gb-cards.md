@@ -11,6 +11,11 @@ tested; the numbers below are from that card only.
 | CPU, RAM | Ryzen 9 5900X (Zen 3, 12 cores), 64 GB |
 | Profiles run | Series X 1080p to 1440p and 1440p, Series S 626 and 720, DLSS quality and balanced, frame generation on and off |
 
+Nothing here depends on the CPU, and nothing is specific to NVIDIA: both
+changes work from the memory figures DXGI reports and a standard Direct3D 12
+call (`ID3D12Device1::SetResidencyPriority`), which the code skips without an
+error where the device lacks it. On a card with memory to spare neither acts.
+
 ## Why the budget matters on these cards
 
 Past its DXGI budget Windows pages part of the card's memory into the PC's,
