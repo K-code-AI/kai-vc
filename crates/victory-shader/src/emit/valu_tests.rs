@@ -1865,6 +1865,42 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
+fn v_cvt_f32_u32_rounds_once_on_warp() {
+    let shader = build_valu_cs(&[vop1(0x06, 0, vgpr(1))]); // v_cvt_f32_u32 v0, v1
+    // Marvisak #2186's two WARP misroundings, then both kinds of ties and
+    // their neighbors at every exponent where the conversion can be inexact.
+    let mut cases = vec![[0xDE84_975E, 0, 0, 0], [0xFFFF_FF7F, 0, 0, 0]];
+    for exponent in 24..32 {
+        let base = 1u32 << exponent;
+        let ulp = base >> 23;
+        for midpoint in [base + ulp / 2, base + ulp + ulp / 2] {
+            cases.extend([midpoint - 1, midpoint, midpoint + 1].map(|x| [x, 0, 0, 0]));
+        }
+    }
+    // The original conversion probe also tests U32_EDGES on its own.
+    cases.extend(
+        [
+            0, 1, 2, 3, 7, 0x1F, 0x20, 0x21, 0x3F, 0x40, 0x7F, 0x80, 0xFF, 0x100,
+            0x7FFF, 0x8000, 0xFFFF, 0x1_0000, 0x7F_FFFF, 0x80_0000, 0xFF_FFFF,
+            0x100_0000, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFF,
+            0xFFFF_FFFE, 0xFFFF_FFE0, 0x1234_5678, 0xDEAD_BEEF, 0x5555_5555,
+            0xAAAA_AAAA, 0xFF00_0001, 0x00FF_FF00,
+        ]
+        .map(|x| [x, 0, 0, 0]),
+    );
+    let mut seen = std::collections::HashSet::new();
+    cases.retain(|[x, ..]| seen.insert(*x));
+    eprintln!("Checking {} distinct unsigned inputs", cases.len());
+    run_cases_on(&shader, &cases, &[("WARP", true)], |backend, i, [x, ..], got| {
+        let want = (x as f32).to_bits();
+        if i < 2 {
+            eprintln!("{backend}: v_cvt_f32_u32({x:#010x}) = {got:#010x}, expected {want:#010x}");
+        }
+        assert_eq!(got, want, "{backend}: v_cvt_f32_u32({x:#010x})");
+    });
+}
+
+#[test]
 fn v_cvt_f32_f64_matches_ieee754() {
     // v_cvt_f32_f64 v0, v[1:2] (VOP1 opcode 0x00f -> VOP3 opcode 0x18f).
     let plain = build_valu_cs(&[vop1(0x00f, 0, vgpr(1))]);

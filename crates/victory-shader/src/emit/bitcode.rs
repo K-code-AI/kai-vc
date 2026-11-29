@@ -413,6 +413,36 @@ impl Module {
         }
     }
 
+    /// Evaluate the bits of a synthetic shader result without relying on an
+    /// inexact integer-to-float cast (WARP can misround an inexact uitofp).
+    #[cfg(test)]
+    pub(super) fn scalar_bits(&self, v: V, user: &[u32]) -> Option<u32> {
+        if let V::Const(i) = v
+            && let Const::Float(bits) = self.consts[i as usize].1
+        {
+            return Some(bits);
+        }
+        let V::Inst(i) = v else { return self.address_value(v, user) };
+        let eval = |v| self.scalar_bits(v, user);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, a) => eval(*a),
+            Op::Cast(op @ (Cast::SiToFp | Cast::UiToFp), a) => {
+                let a = eval(*a)?;
+                let n = if *op == Cast::SiToFp { f64::from(a as i32) } else { f64::from(a) };
+                let f = n as f32;
+                (f64::from(f) == n).then_some(f.to_bits())
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && self.int_value(args[0]) == Some(46) =>
+            {
+                let [a, b, c] = [eval(args[1])?, eval(args[2])?, eval(args[3])?].map(f32::from_bits);
+                Some(a.mul_add(b, c).to_bits())
+            }
+            _ => self.address_value(v, user),
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
