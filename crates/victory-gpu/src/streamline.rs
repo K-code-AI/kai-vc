@@ -3373,13 +3373,32 @@ pub(crate) fn line(frames: f64) {
     let [done, failed, forwarded, on, off, shown, over_budget] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN, &OVER_BUDGET].map(|c| c.swap(0, Relaxed));
     if plan.dlss || forwarded > 0 {
+        // The sizes, because "DLSS is on" and "DLSS is saving anything" are not
+        // the same claim, and until now the log could only answer the first: it
+        // counted upscalings and never said between which sizes. A run of
+        // 2026-11-29 asked for `--dlss quality` on the command line and ran in
+        // ultraperformance, which is what the F1 menu had saved and what that
+        // file says it does (applied over the play settings at every start) -
+        // an argument replaced by a stale file shows nowhere else.
+        let sizes = match upscaled_lately() {
+            Some((mode, render, output, letter)) => format!(
+                ", {mode} from {}x{} to {}x{}{}",
+                render[0],
+                render[1],
+                output[0],
+                output[1],
+                letter.map(|c| format!(" preset {c}")).unwrap_or_default()
+            ),
+            None => ", nothing upscaled in the last two seconds".to_string(),
+        };
         tracing::info!(
-            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}",
+            "DLSS per frame: {:.2} upscalings by DLSS, {:.2} failed, {:.2} left to the title's FidelityFX ({} by DLSS so far){}{}",
             done as f64 / frames,
             failed as f64 / frames,
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed),
-            past_budget(over_budget, frames)
+            past_budget(over_budget, frames),
+            sizes
         );
     }
     if plan.framegen {

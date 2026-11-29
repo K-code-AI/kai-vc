@@ -6,7 +6,14 @@
 #   play --verdict                       read the last run instead of starting one
 #   play --warm                          make the shaders this build asks for (CPU only)
 #   play --desktop                       add a menu entry, so a click starts it too
+#   play --warmup 90                     play 90 s, then restart into what was made
+#   play --keep-settings                 leave the F1 menu's file alone
 #   play -- --series-x --fps 60          other arguments; see below
+#
+# It writes the F1 menu's file (victory-settings.txt) before starting, because
+# that file's values win over the arguments of every start: 720p inside Series S,
+# DLSS quality, 30 fps, frame generation off. What was there is kept as a backup
+# beside it, and `--keep-settings` leaves it as the menu left it.
 #
 # What it does is what Lutris was configured to do, read off its own game
 # configuration (`~/.local/share/lutris/games/scarlet-*.yml`) rather than
@@ -31,6 +38,13 @@ GAME=${GAME:-/Data/Scarlet/game}
 REPO=${KAI_REPO:-/Data/Scarlet/kai-vc}
 EXE="$GAME/victory.exe"
 LOGS="$PREFIX/drive_c/users/kaida/AppData/Local/victory/logs"
+# Where the F1 menu saves. Its values are applied over the play arguments at
+# every start - the file says so on its own first line - so a launcher that does
+# not write it is a launcher whose arguments lose. On 2026-11-29 a start asked
+# for `--dlss quality --fps 30` and ran in ultraperformance, uncapped, with frame
+# generation on, because the file held MENU_S_RES=360, MENU_FPS=1000 and
+# MENU_FRAMEGEN=2 from a menu session nobody meant to still be in force.
+SETTINGS=${VICTORY_SETTINGS:-${LOGS%/*}/victory-settings.txt}
 
 # The arguments Lutris was given, kept as the default so a plain `play` is the
 # configuration this machine was measured with.
@@ -47,6 +61,43 @@ wine_bin() {
 }
 
 say() { printf '%s\n' "$*"; }
+
+# --- the settings the F1 menu owns --------------------------------------------
+# What a run of this machine should say it is, in the one place that beats the
+# command line. 720p inside Series S is the console's own internal size, DLSS
+# quality takes it up from there, and nothing is generated: the aim is 30 frames
+# the machine rendered, not 30 frames of which half were invented.
+WANT_SETTINGS=(
+  VICTORY_MENU_CONSOLE=series-s
+  VICTORY_MENU_S_RES=720
+  VICTORY_MENU_DLSS=quality
+  VICTORY_MENU_FRAMEGEN=0
+  VICTORY_MENU_FPS=30
+)
+
+own_settings() {
+  local pair k now changed=()
+  for pair in "${WANT_SETTINGS[@]}"; do
+    k=${pair%%=*}
+    now=$(grep -a "^$k=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)
+    [ "$now" = "${pair#*=}" ] || changed+=("${k#VICTORY_MENU_}: ${now:-unset} -> ${pair#*=}")
+  done
+  if [ ${#changed[@]} -eq 0 ]; then
+    say "settings : 720p inside, DLSS quality, 30 fps, nothing generated (as measured)"
+    return 0
+  fi
+  local backup="$SETTINGS.before-kai-$(date +%m%d-%H%M)"
+  [ -f "$SETTINGS" ] && cp "$SETTINGS" "$backup"
+  {
+    echo "# Written by kai-launch.sh. The F1 menu writes this file too and its values"
+    echo "# win over the play arguments, so the settings a run is measured with live here."
+    echo "# What was here before: $backup"
+    grep -avE '^#|^(VICTORY_MENU_(CONSOLE|S_RES|DLSS|FRAMEGEN|FPS))=' "$SETTINGS" 2>/dev/null
+    printf '%s\n' "${WANT_SETTINGS[@]}"
+  } > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+  say "settings : written, because the file said otherwise than this run means to:"
+  for pair in "${changed[@]}"; do say "             $pair"; done
+}
 
 # --- the card ----------------------------------------------------------------
 card_free() {
@@ -142,8 +193,10 @@ while [ $# -gt 0 ]; do
     --warm) mode=warm; shift ;;
     --desktop) mode=desktop; shift ;;
     --no-verdict) NOVERDICT=1; shift ;;
+    --keep-settings) KEEP_SETTINGS=1; shift ;;
+    --warmup) WARMUP=${2:-90}; shift 2 ;;
     --) shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -192,6 +245,8 @@ if ! card_free; then
   exit 1
 fi
 
+[ -n "${KEEP_SETTINGS:-}" ] || own_settings
+
 started=$(date +%s)
 say "starting : $w $EXE ${args[*]}"
 say "           log: $(ls -t "$LOGS"/*.log 2>/dev/null | head -1) (the run makes a newer one)"
@@ -208,6 +263,18 @@ export VICTORY_MOUSE_CAPTURE=${VICTORY_MOUSE_CAPTURE:-1}
 export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}
 export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-12000000000}
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
+# The warm-up. Without one the first start of a build makes its shaders while
+# the world loads, which is what the 2026-11-29 run measured: a median of 10.9
+# fps and one frame of 23.8 s with 2,121 draws waiting on pipelines. Once per
+# build, into the cache the run then reads. `--warmup N` asks the layer instead
+# to play N seconds and restart itself, which is what also fills the pipeline
+# library - the other cache, the one nothing offline can fill.
+if [ -n "${WARMUP:-}" ]; then
+  export VICTORY_WARMUP_RESTART="$WARMUP"
+  say "warm-up  : the layer plays $WARMUP s, then restarts into what it made."
+else
+  export VICTORY_WARMUP_PRELOAD=${VICTORY_WARMUP_PRELOAD:-1}
+fi
 
 "$w" "$EXE" "${args[@]}"
 code=$?

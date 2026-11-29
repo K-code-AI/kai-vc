@@ -1282,8 +1282,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
     // every start would preload again.
     let mut preload = false;
+    // The frame generation test used to be `VICTORY_FRAMEGEN == "1"`, which
+    // asks for more than it means: a file saved by the F1 menu holds the number
+    // of frames shown per rendered one, so 2x - the setting the menu writes and
+    // the one this machine was run with - is not "1", and neither is frame
+    // generation off, which is how the title is played when the aim is a
+    // rendered 30 rather than a presented one. Neither case warmed anything, and
+    // the first run of a build paid for it: 2026-11-29, build 89aa309c, RTX
+    // 5070, scene 360p, a median of 10.9 fps with one frame of 23.8 s in which
+    // 2,121 draws waited on pipelines being made. So: any frame generation at
+    // all, or `VICTORY_WARMUP_PRELOAD=1` from a launcher that means it. The
+    // mark keeps it to the once per build it always was.
+    let warming = std::env::var("VICTORY_WARMUP_PRELOAD").is_ok_and(|v| v.trim() == "1");
     if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        && (warming || s.contains_key("VICTORY_FRAMEGEN"))
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
