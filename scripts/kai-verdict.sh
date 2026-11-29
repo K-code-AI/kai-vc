@@ -23,6 +23,14 @@ sed 's/\x1b\[[0-9;]*m//g' "$log" > "$tmp"
 
 ts=$(grep -m1 -aoE '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' "$tmp" || true)
 echo "run: $(basename "$log")"
+# Which build made this log. Builds from 2026-11-29 07:10 on say so in their header;
+# before that the only clues were the switch names in the same line.
+ran=$(grep -m1 -aoE 'commit=[0-9a-f]+(-dirty)?' "$tmp" || true)
+if [ -n "$ran" ]; then
+  echo "     ${ran#commit=}  (from the log header)"
+else
+  echo "     no commit in the header: a build older than the commit stamp"
+fi
 echo "     started ${ts:-?} UTC   last line $(tail -1 "$tmp" | cut -c1-19)   $(wc -l < "$tmp") lines"
 
 # --- what was running -------------------------------------------------------
