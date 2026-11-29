@@ -36,8 +36,27 @@ fn main() {
         "cargo:rustc-env=VICTORY_BUILD={hash}{}",
         if dirty { "-dirty" } else { "" }
     );
-    // So the value follows the checkout and not merely this file.
-    if std::path::Path::new("../../.git/HEAD").exists() {
+    // So the value follows the checkout and not merely this file. Committing does
+    // not touch `.git/HEAD` - it holds `ref: refs/heads/main` - so what moves is
+    // the ref that HEAD points at, and that is the file to watch. When refs are
+    // packed the loose file is gone and `packed-refs` is the one that changes.
+    let head = std::path::Path::new("../../.git/HEAD");
+    if head.exists() {
         println!("cargo:rerun-if-changed=../../.git/HEAD");
+        let text = std::fs::read_to_string(head).unwrap_or_default();
+        match text.trim().strip_prefix("ref: ") {
+            Some(r) => {
+                let r = std::path::Path::new("../../.git").join(r.trim());
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    if r.exists() {
+                        r.display().to_string()
+                    } else {
+                        "../../.git/packed-refs".to_owned()
+                    }
+                );
+            }
+            None => println!("cargo:rerun-if-changed=../../.git/HEAD"),
+        }
     }
 }
