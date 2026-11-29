@@ -89,4 +89,19 @@ else
   echo "  frames   : no frame-rate line - the run did not reach presenting"
 fi
 
+# Where a frame's milliseconds are, because "it is slow" is not a diagnosis and
+# the four numbers say which thing to work on. The card's own time is the one to
+# read first: with it near idle and preparing large, the time is ours - the
+# copies out to the card and the copies back of what shaders wrote - and no
+# resolution or DLSS change reaches it. Over the hour run of 166bcabc on
+# 2026-11-29: preparing 51.3, copies out 27.3, copying back 17.8, on the card
+# 3.9 ms a frame. The build after it (#2971, #2509, #2530) is about the first two.
+_pre=$(grep -aoE '\([0-9.]+ preparing' "$tmp" | awk '{gsub("[(:]","",$1); s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f", s/NR; else printf "-"}')
+_cop=$(grep -aoE 'copies [0-9.]+ ms' "$tmp" | awk '{s+=$2; if($2>m)m=$2} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}')
+_bak=$(grep -aoE '[0-9.]+ copying back' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}')
+_crd=$(grep -aoE '[0-9.]+ on the GPU' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}')
+  echo "  a frame  : preparing ${_pre} ms | copies out ${_cop} ms | copying back ${_bak} ms | on the card ${_crd} ms"
+  echo "             (with the card near idle, the time is ours: no resolution or"
+  echo "             DLSS change reaches it. Baseline 166bcabc: 51.3 / 27.3 / 17.8 / 3.9)"
+
 echo "  the file : $log"
