@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+    THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{frames_of, name_of, other_threads, start_of, thread_in_process};
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -112,23 +113,36 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
 
 /// Opens the threads that are new, and chooses the ones to sample.
 fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
+    // SAFETY: plain query for the current process ID.
+    let process = unsafe { GetCurrentProcessId() };
     for id in other_threads() {
-        threads.entry(id).or_insert_with(|| {
-            // SAFETY: opens a thread of our own process; kept open for the
-            // profile's life, so the id stays its own.
-            let handle =
-                unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
-            let first = if handle.is_null() { 0 } else { cpu(handle) };
+        if threads.contains_key(&id) {
+            continue;
+        }
+        // SAFETY: opens the thread for this ID; its owning process is verified below
+        // in case the ID was reused by another process after the snapshot.
+        let handle =
+            unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
+        if !thread_in_process(handle, process) {
+            if !handle.is_null() {
+                // SAFETY: we opened it.
+                unsafe { CloseHandle(handle) };
+            }
+            continue;
+        }
+        let first = cpu(handle);
+        threads.insert(
+            id,
             Thread {
                 handle,
-                start: if handle.is_null() { String::new() } else { locate(start_of(handle)) },
-                name: if handle.is_null() { String::new() } else { name_of(handle) },
+                start: locate(start_of(handle)),
+                name: name_of(handle),
                 first,
                 last: first,
                 now: first,
                 samples: 0,
-            }
-        });
+            },
+        );
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
