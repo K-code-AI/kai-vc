@@ -1865,6 +1865,28 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
+fn v_cvt_f32_u32_rounds_once_on_warp() {
+    let shader = build_valu_cs(&[vop1(0x06, 0, vgpr(1))]); // v_cvt_f32_u32 v0, v1
+    // Marvisak #2186's two WARP misroundings, then both kinds of ties and
+    // their neighbors at every exponent where the conversion can be inexact.
+    let mut cases = vec![[0xDE84_975E, 0, 0, 0], [0xFFFF_FF7F, 0, 0, 0]];
+    for exponent in 24..32 {
+        let base = 1u32 << exponent;
+        let ulp = base >> 23;
+        for midpoint in [base + ulp / 2, base + ulp + ulp / 2] {
+            cases.extend([midpoint - 1, midpoint, midpoint + 1].map(|x| [x, 0, 0, 0]));
+        }
+    }
+    run_cases_on(&shader, &cases, &[("WARP", true)], |backend, i, [x, ..], got| {
+        let want = (x as f32).to_bits();
+        if i < 2 {
+            eprintln!("{backend}: v_cvt_f32_u32({x:#010x}) = {got:#010x}, expected {want:#010x}");
+        }
+        assert_eq!(got, want, "{backend}: v_cvt_f32_u32({x:#010x})");
+    });
+}
+
+#[test]
 fn v_cvt_f32_f64_matches_ieee754() {
     // v_cvt_f32_f64 v0, v[1:2] (VOP1 opcode 0x00f -> VOP3 opcode 0x18f).
     let plain = build_valu_cs(&[vop1(0x00f, 0, vgpr(1))]);
