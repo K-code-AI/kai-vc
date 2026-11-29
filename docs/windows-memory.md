@@ -38,6 +38,9 @@ F1 preferences can override launcher options.
 .\target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe' --series-s --dlss off --no-framegen-ready --fps 30
 ```
 
+What this fork does on 8 GB cards past their budget, and the switches to try
+on one, are in [8gb-cards.md](8gb-cards.md).
+
 On a card with 4 GB or less, also set `VICTORY_CARD_ROOM_FOR_TARGETS_MB=768`:
 the 3,072 MiB default is never released on Series S, where the targets stay
 under 1.5 GiB (see *On a 4 GB card* below).
