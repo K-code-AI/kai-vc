@@ -10,6 +10,8 @@
 #   play --keep-settings                 leave the F1 menu's file alone
 #   play --fast                          540p inside and DLSS performance instead
 #   play --lean                          grow memory windows instead of remaking them
+#   play --diag                          the diagnostics build: a 5-minute measurement
+#                                        of where the copying time goes, not a play
 #   play -- --series-x --fps 60          other arguments; see below
 #
 # It writes the F1 menu's file (victory-settings.txt) before starting, because
@@ -222,9 +224,10 @@ while [ $# -gt 0 ]; do
     --keep-settings) KEEP_SETTINGS=1; shift ;;
     --fast) FAST=1; shift ;;
     --lean) LEAN=1; shift ;;
+    --diag) DIAG=1; shift ;;
     --warmup) WARMUP=${2:-90}; shift 2 ;;
     --) shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -265,6 +268,22 @@ case "$mode" in
 esac
 
 w=$(wine_bin) || { say "no wine runner found under Lutris' runners/wine; set RUNNER=..."; exit 1; }
+
+if [ -n "${DIAG:-}" ]; then
+  # The diagnostics build, staged beside the release one. It is the only build
+  # that says where the copying back goes - the scan of what shaders wrote, the
+  # query of what is in physical memory, or the wait for the card itself -
+  # because the counters for those are behind `feature = "diagnostics"` and the
+  # frame's stage timers are empty functions without it. It costs some frame
+  # rate on its own account, so it is a five-minute measurement and not a way
+  # to play; the shader cache is keyed to the translator, not the build, so
+  # switching to it does not make the shaders again.
+  d=$(ls -1dt "$(dirname "$REPO")"/kai/dist/kai-vc-*/ 2>/dev/null | head -1)
+  [ -f "${d}victory-diag.exe" ] || { say "--diag: no victory-diag.exe staged in ${d:-the dist folder}."; exit 1; }
+  EXE="${d}victory-diag.exe"
+  say "build    : the diagnostics one, $EXE"
+  say "           a measurement, not a play session: expect it to be slower."
+fi
 
 # The card first: starting a run that cannot have its memory teaches nothing.
 if ! card_free; then
