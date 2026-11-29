@@ -424,18 +424,18 @@ pub(crate) fn with_copy_queue_sync(
 }
 
 /// Whether new memory the card writes is given a high residency priority
-/// (`VICTORY_RESIDENCY_PRIORITY=1`; off by default: all of it normal, as
+/// (on by default; `VICTORY_RESIDENCY_PRIORITY=0`: all of it normal, as
 /// before). Past its budget the system moves some of the card's memory into
-/// the PC's, lowest priority first: an 8 GB card stood at 7.3 to 7.6 GB of
-/// a budget of 6.75 to 6.94 GB in play (RTX 4060 Ti, 2026-11-27). With
-/// this what goes first is textures the title fills (normal: blocks and
-/// copies of their own), and render targets, depth, the card copies of
-/// title buffers and other memory shaders write (high) stay. A hint only:
-/// nothing reads or writes differently. Off by default until runs on such a
-/// card have compared it (docs/8gb-cards.md).
+/// the PC's, and with every priority normal it moved render targets too,
+/// which every frame reads and writes again. With this, textures the title
+/// fills (normal: blocks and copies of their own) go first, and render
+/// targets, depth and other memory shaders write (high) stay. On an RTX 4060
+/// Ti 8 GB at the same places (docs/8gb-cards.md): 3.4 fps and 181 ms of GPU
+/// a frame without it, 14.9 fps and 2.3 ms with it. A hint only: nothing
+/// reads or writes differently, and a card under its budget pages nothing.
 fn residency_priority_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
 }
 
 /// The residency priority [`residency_priority_on`] gives a resource of
@@ -478,7 +478,7 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
         && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
     {
-        tracing::info!("render targets, depth and memory shaders write: high residency priority (VICTORY_RESIDENCY_PRIORITY=1)");
+        tracing::info!("render targets, depth and memory shaders write: high residency priority (VICTORY_RESIDENCY_PRIORITY=0: normal)");
     }
 }
 
