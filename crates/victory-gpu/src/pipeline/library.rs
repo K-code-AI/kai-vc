@@ -865,8 +865,26 @@ fn rebuild(
     device: &ID3D12Device1,
     live: &[(HSTRING, Later)],
 ) -> windows::core::Result<(ID3D12PipelineLibrary1, Rebuilt)> {
-    // SAFETY: an empty library reads no bytes.
-    let fresh: ID3D12PipelineLibrary1 = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[])?.cast()? };
+    // An empty library asks for a null blob, the way `open` does just above:
+    // `&[]` has a non-null pointer, and vkd3d-proton refuses a zero-length
+    // blob whose pointer is not null, so under Wine every rebuild failed with
+    // E_INVALIDARG and lost the pipelines it was rewriting.
+    let mut empty: Option<ID3D12PipelineLibrary> = None;
+    // SAFETY: the device's own method, a blob of length zero with the pointer
+    // `null_when_empty` chose, and a live out pointer.
+    let fresh: ID3D12PipelineLibrary1 = unsafe {
+        (Interface::vtable(device).CreatePipelineLibrary)(
+            Interface::as_raw(device),
+            null_when_empty(&[]),
+            0,
+            &ID3D12PipelineLibrary::IID,
+            (&raw mut empty).cast(),
+        )
+        .ok()?;
+        empty
+    }
+    .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?
+    .cast()?;
     let mut seen = HashSet::new();
     let mut rebuilt = Rebuilt::default();
     for (name, Later(pso)) in live {
