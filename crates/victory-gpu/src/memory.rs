@@ -164,6 +164,7 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    ever_owned: bool,
 }
 
 /// A packed structure the builder came to.
@@ -526,7 +527,7 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false, ever_owned: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
     }
@@ -592,7 +593,7 @@ impl Memory {
                 // A shorter replacement retained the original slots during land(). At
                 // this sweep the replacement has taken ownership of the overlap. Only
                 // its predecessor's exclusive tail can be left with no owner.
-                if held.theirs && held.owners == 0 {
+                if held.ever_owned && held.theirs && held.owners == 0 {
                     self.release(page);
                     self.stats.reclaimed_tail += 1;
                 } else {
@@ -761,6 +762,7 @@ impl Memory {
                     continue;
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
+                    held.ever_owned = true;
                     held.owners += 1;
                     held.theirs |= new;
                 }
@@ -1598,13 +1600,14 @@ mod tests {
         m.frame = 7;
         let addr = first * PAGE + 256;
         let mut slots = Vec::new();
-        for i in 0..4 {
+        for i in 0..5 {
             let (n, at) = m.free.pop().unwrap();
             m.hold(first + i, at, n);
             slots.push((n, at));
             let h = m.pages.get_mut(&(first + i)).unwrap();
             h.theirs = i != 3;
-            h.owners = if i == 2 { 2 } else { 1 };
+            h.ever_owned = i != 4;
+            h.owners = if i == 2 { 2 } else if i == 4 { 0 } else { 1 };
             h.looked = m.frame; // no title reads in this ownership fixture
         }
         m.packed.insert(addr, Packed { header: 1, len: 3 * PAGE, frame: 7 });
@@ -1618,7 +1621,7 @@ mod tests {
         assert_eq!(m.free.len(), before + 1);
         assert_eq!(m.free.last(), Some(&slots[1]));
         assert_eq!(m.copy_of(first + 1), None);
-        for i in [0usize, 2, 3] {
+        for i in [0usize, 2, 3, 4] {
             assert_eq!(m.copy_of(first + i as u64), Some(slots[i].0));
             assert_eq!(m.pages[&(first + i as u64)].at, slots[i].1);
         }
