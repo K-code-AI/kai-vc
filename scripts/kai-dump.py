@@ -211,9 +211,14 @@ def main():
         print("no exception stream in this dump")
         return 1
     tid, code, addr, params = exc
-    write = bool(params[0] & 2) if params else False
+    # ExceptionInformation[0] is a small enum, not a bitmask: 0 reading, 1
+    # writing, 8 executing (a DEP fault). Testing bit 1 of it calls every write a
+    # read - found 2026-11-29 against a dump whose faulting bytes are
+    # `mov dword ptr [0x0], 0x4D8BD421`, a store, printed as a read.
+    access = {0: "reading", 1: "writing", 8: "executing"}.get(params[0]) if params else None
     target = params[1] if len(params) > 1 else 0
-    print(f"exception 0x{code:08X} ({'write' if write else 'read'} of 0x{target:X}) on thread {tid}")
+    said = f"({access} 0x{target:X})" if access else f"(access kind {params[0] if params else '?'})"
+    print(f"exception 0x{code:08X} {said} on thread {tid}")
 
     def where(a):
         for b, e, nm in mods:
