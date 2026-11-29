@@ -13,8 +13,8 @@
 //! A buffer made here is kept, a reference of ours beside the list's. Once
 //! ours is the only one left (the list was reset: its work on the card is
 //! done) and has been for [`REST_MS`], it is handed out again, of the same
-//! size class (powers of two from 64 KiB, the host's own granularity, up to
-//! [`LARGEST`]). Its bytes are what its last user left: only callers that
+//! size class (quarter octaves from 64 KiB, up to [`LARGEST`]; see [`class`]).
+//! Its bytes are what its last user left: only callers that
 //! write all they read take one.
 
 use std::sync::Mutex;
@@ -68,8 +68,21 @@ static POOLS: [Mutex<Pool>; 3] = [const { Mutex::new(Pool { kept: Vec::new(), by
 static COUNTS: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 
 /// The size a buffer of `size` bytes is made with, or `None`: not recycled.
+///
+/// Quarter octaves, from kelvaroq's upload pool, rather than powers of two: a
+/// class is never more than a quarter above what was asked, where the next
+/// power of two could be nearly twice it. The pool holds [`MOST`] bytes in
+/// total, so every slot wasted on the gap between a buffer and its class is a
+/// buffer that cannot be kept - and a buffer not kept is one made anew, waited
+/// for, and freed, which is the whole cost this module exists to avoid. A 68 KiB
+/// copy used to hold a 128 KiB slot; it holds an 80 KiB one.
 pub(crate) fn class(size: u64) -> Option<u64> {
-    (size <= LARGEST).then(|| size.max(1 << 16).next_power_of_two())
+    let b = size.max(1 << 16);
+    (b <= LARGEST).then(|| {
+        let top = 63 - b.leading_zeros();
+        let step = 1u64 << top.saturating_sub(2);
+        b.div_ceil(step).saturating_mul(step)
+    })
 }
 
 /// A buffer of `class` bytes no one else holds, rested; with its mapping.
@@ -148,5 +161,31 @@ mod tests {
         assert_eq!(class((1 << 16) + 1), Some(1 << 17));
         assert_eq!(class(16 << 20), Some(16 << 20));
         assert_eq!(class((16 << 20) + 1), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LARGEST, class};
+
+    /// A class is never below what was asked, never more than a quarter above
+    /// it, and is its own class: a buffer is only kept again when its capacity
+    /// is a class, so a class that moved on a second call would leave every
+    /// buffer unkeepable and the pool empty.
+    #[test]
+    fn a_class_fits_and_stays_where_it_was() {
+        let mut sizes: Vec<u64> = (1..400).map(|i| i * 1024).collect();
+        sizes.extend((0..2000).map(|i| (1u64 << 16) + i * 7919));
+        sizes.extend((0..25).map(|i| 1u64 << i));
+        for s in sizes {
+            let Some(c) = class(s) else { continue };
+            assert!(c >= s, "{s} -> {c} is under what was asked");
+            assert_eq!(class(c), Some(c), "{s} -> {c} is not its own class");
+            if s >= 1 << 16 {
+                assert!(c - s <= s / 4 + 1024, "{s} -> {c} wastes more than a quarter");
+            }
+        }
+        assert_eq!(class(LARGEST), Some(LARGEST));
+        assert_eq!(class(LARGEST + 1), None, "past the largest is not recycled");
     }
 }
