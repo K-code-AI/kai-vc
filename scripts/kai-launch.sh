@@ -8,6 +8,7 @@
 #   play --desktop                       add a menu entry, so a click starts it too
 #   play --warmup 90                     play 90 s, then restart into what was made
 #   play --keep-settings                 leave the F1 menu's file alone
+#   play --fast                          540p inside and DLSS performance instead
 #   play -- --series-x --fps 60          other arguments; see below
 #
 # It writes the F1 menu's file (victory-settings.txt) before starting, because
@@ -76,14 +77,29 @@ WANT_SETTINGS=(
 )
 
 own_settings() {
+  # 720p inside Series S is what the console renders, so that is the default:
+  # the aim is 30 frames the machine drew at its own internal size. `--fast`
+  # trades that for 540p inside with DLSS performance - four times fewer pixels -
+  # for the scenes that cannot hold 30 any other way.
+  local want=("${WANT_SETTINGS[@]}")
+  if [ -n "${FAST:-}" ]; then
+    want=(
+      VICTORY_MENU_CONSOLE=series-s
+      VICTORY_MENU_S_RES=540
+      VICTORY_MENU_DLSS=performance
+      VICTORY_MENU_FRAMEGEN=0
+      VICTORY_MENU_FPS=30
+    )
+  fi
   local pair k now changed=()
-  for pair in "${WANT_SETTINGS[@]}"; do
+  for pair in "${want[@]}"; do
     k=${pair%%=*}
     now=$(grep -a "^$k=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)
     [ "$now" = "${pair#*=}" ] || changed+=("${k#VICTORY_MENU_}: ${now:-unset} -> ${pair#*=}")
   done
+  local said="${want[1]#*=}p inside, DLSS ${want[2]#*=}, ${want[4]#*=} fps, nothing generated"
   if [ ${#changed[@]} -eq 0 ]; then
-    say "settings : 720p inside, DLSS quality, 30 fps, nothing generated (as measured)"
+    say "settings : $said (as measured)"
     return 0
   fi
   local backup="$SETTINGS.before-kai-$(date +%m%d-%H%M)"
@@ -93,9 +109,9 @@ own_settings() {
     echo "# win over the play arguments, so the settings a run is measured with live here."
     echo "# What was here before: $backup"
     grep -avE '^#|^(VICTORY_MENU_(CONSOLE|S_RES|DLSS|FRAMEGEN|FPS))=' "$SETTINGS" 2>/dev/null
-    printf '%s\n' "${WANT_SETTINGS[@]}"
+    printf '%s\n' "${want[@]}"
   } > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
-  say "settings : written, because the file said otherwise than this run means to:"
+  say "settings : written ($said), because the file said otherwise than this run means to:"
   for pair in "${changed[@]}"; do say "             $pair"; done
 }
 
@@ -140,6 +156,15 @@ do_check() {
   say "  S: drive : $(readlink "$PREFIX/dosdevices/s:" 2>/dev/null || echo 'not linked - the title wants S:\Scarlet\game')"
   card_free || true
   build_id "$w"
+  # What a start would actually run as, since this file beats the arguments.
+  local k v out="" gen=""
+  for pair in "${WANT_SETTINGS[@]}"; do
+    k=${pair%%=*}; v=$(grep -a "^$k=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)
+    out="$out ${k#VICTORY_MENU_}=${v:-default}"
+    [ "$k" != VICTORY_MENU_FRAMEGEN ] || case "$v" in ""|0) ;; *) gen="on ($v)" ;; esac
+  done
+  say "  menu file:$out"
+  [ -z "$gen" ] || say "             frame generation is $gen: the frames shown are not all rendered."
   local cache="$PREFIX/drive_c/users/kaida/AppData/Local/victory/cache/shaders"
   if [ -d "$cache" ]; then
     say "  shaders  : $(du -sh "$cache" 2>/dev/null | cut -f1) cached in the prefix"
@@ -194,9 +219,10 @@ while [ $# -gt 0 ]; do
     --desktop) mode=desktop; shift ;;
     --no-verdict) NOVERDICT=1; shift ;;
     --keep-settings) KEEP_SETTINGS=1; shift ;;
+    --fast) FAST=1; shift ;;
     --warmup) WARMUP=${2:-90}; shift 2 ;;
     --) shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1"); shift ;;
   esac
 done
