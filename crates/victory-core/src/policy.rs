@@ -14,7 +14,19 @@ pub const ROOT_MARKER: &str = ".victory-root";
 /// The source tree this binary was compiled from.
 fn compiled_workspace_root() -> PathBuf {
     // crates/victory-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    unix_build_path(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+/// A path the build named, as this program can open it. Built on Linux for
+/// Windows (cargo xwin) and run under Wine, the build's Unix path is on
+/// Wine's Z: drive, the host's whole file system; without the drive,
+/// Windows would read it as a folder of the current drive.
+pub fn unix_build_path(path: &str) -> PathBuf {
+    if cfg!(windows) && path.starts_with('/') {
+        PathBuf::from(format!("Z:{}", path.replace('/', "\\")))
+    } else {
+        PathBuf::from(path)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

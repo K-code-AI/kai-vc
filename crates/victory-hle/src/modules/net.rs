@@ -320,6 +320,13 @@ pub extern "system" fn WSAConnectByList(
             return 0;
         }
     }
+    // Wine's ws2_32 has no WSAConnectByList: the connect fails there, as a
+    // blocked one does, rather than the process ending on the missing export.
+    if crate::host::function("ws2_32.dll", "WSAConnectByList").is_none() {
+        const WSAEOPNOTSUPP: i32 = 10045;
+        host!("ws2_32.dll", "WSASetLastError": extern "system" fn(i32))(WSAEOPNOTSUPP);
+        return 0;
+    }
     host!("ws2_32.dll", "WSAConnectByList": extern "system" fn(Socket, *const u8, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, list, local_len, local, remote_len, remote, timeout, reserved,
     )
@@ -585,7 +592,9 @@ pub extern "system" fn GetAddrInfoExA(
     completion: *const c_void,
     handle: *mut Handle,
 ) -> i32 {
-    if !resolvable(narrow(name)) {
+    // Wine's ws2_32 has no GetAddrInfoExA: no name is found there, as for a
+    // blocked lookup, rather than the process ending on the missing export.
+    if !resolvable(narrow(name)) || crate::host::function("ws2_32.dll", "GetAddrInfoExA").is_none() {
         return blocked_lookup(result);
     }
     host!("ws2_32.dll", "GetAddrInfoExA": extern "system" fn(*const c_char, *const c_char, u32, *const c_void, *const c_void, *mut *mut c_void, *const c_void, *mut c_void, *const c_void, *mut Handle) -> i32)(
@@ -1105,7 +1114,10 @@ mod tests {
         // exist on newer Windows (WinHttpGetProxySettingsEx is absent from
         // Windows 10's winhttp.dll); the HLE supplies those itself, so skip
         // them only when the host really lacks them.
-        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx"];
+        // WSAConnectByList and GetAddrInfoExA: Wine's ws2_32 lacks them, and
+        // the overrides then fail the connect or the lookup.
+        const NEWER_WINDOWS_ONLY: &[&str] = &["WinHttpGetProxySettingsEx", "WSAConnectByList", "GetAddrInfoExA"];
+        let mut missing = Vec::new();
         for e in m.exports.iter().filter(|e| !e.name.starts_with('#')) {
             let dll = if e.name.starts_with("WinHttp") {
                 "winhttp.dll"
@@ -1113,10 +1125,10 @@ mod tests {
                 "ws2_32.dll"
             };
             let present = crate::host::function(dll, e.name).is_some();
-            if !present && NEWER_WINDOWS_ONLY.contains(&e.name) {
-                continue;
+            if !present && !NEWER_WINDOWS_ONLY.contains(&e.name) {
+                missing.push(format!("{dll}!{}", e.name));
             }
-            assert!(present, "{dll} lacks {}", e.name);
         }
+        assert!(missing.is_empty(), "the host lacks {}", missing.join(", "));
     }
 }

@@ -32,7 +32,28 @@ The program is then at
 
 ## Running
 
-Use your own dump. Change the three paths to yours:
+`scripts/play-proton.sh` does the steps below. It finds the newest GE-Proton
+(else Proton - Experimental), uses `umu-run` where it is installed, sets
+`PROTON_ENABLE_NVAPI=1`, gives Wine the dump's real path and says where the
+logs are:
+
+```sh
+scripts/play-proton.sh --exe /path/to/dump/game_scarlett_master.exe                 # play
+scripts/play-proton.sh --exe /path/to/dump/game_scarlett_master.exe -- --dlss off   # play, with options
+scripts/play-proton.sh -- upscaler-check --device                                    # any other command
+```
+
+`--proton DIR`, `--prefix DIR` (default `~/Games/victory-prefix`), `--build`
+and `--proton-log` are described by `--help`. At the start, the log has a
+`running under Wine` line with the Wine build, the kernel, the vkd3d-proton
+and dxvk-nvapi versions, whether the driver's `nvngx.dll` is in the prefix and
+`vm.max_map_count`. It warns about known-bad versions.
+
+`scripts/test-proton.sh` builds the workspace's tests for Windows and runs each
+test program under the same Proton (`-p <crate>` for one crate). Logs go to
+`target/proton-tests/`.
+
+By hand, with your own dump. Change the three paths to yours:
 
 ```sh
 env GAMEID=umu-default \

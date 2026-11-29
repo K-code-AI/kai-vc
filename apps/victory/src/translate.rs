@@ -1068,7 +1068,7 @@ mod tests {
     #[test]
     fn emit_dump_inside_repo_is_refused() {
         // SAFETY: no other test in this binary touches the environment.
-        unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
+        unsafe { std::env::set_var("VICTORY_EMIT_DUMP", victory_core::policy::unix_build_path(env!("CARGO_MANIFEST_DIR"))) };
         let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
         let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
         // SAFETY: as above; unset so a later test's `run` is not refused.

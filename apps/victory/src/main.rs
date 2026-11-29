@@ -14,6 +14,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod wine;
 
 use std::path::PathBuf;
 
@@ -444,6 +446,7 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe);
             }
             victory_core::logging::init("info");
+            wine::report();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             let console = if ready.series_s { Console::SeriesS } else { Console::SeriesX };
@@ -458,6 +461,8 @@ fn main() -> Result<()> {
         return done;
     }
     victory_core::logging::init("info");
+    #[cfg(windows)]
+    wine::report();
     match cli.command {
         Command::Inspect {
             file,
