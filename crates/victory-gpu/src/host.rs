@@ -1428,6 +1428,23 @@ fn create() -> anyhow::Result<Host> {
             let forced = std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1");
             victory_shader::emit::set_host_rdna(forced || amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // An atomic subtraction on group memory is written as a compare-exchange
+        // loop on an NVIDIA card: that vendor's compiler refuses the pipeline of a
+        // program with one outright, as out of memory (weatherParticle
+        // `CS_BeginUpdate`, compute `7f61193d2c0e5f22`). `VICTORY_ATOMIC_SUB_LOOP`
+        // `=1` or `=0` decides otherwise. Part of the translation, so
+        // `shader_cache` keys on it; set before anything is translated.
+        {
+            let on = match std::env::var("VICTORY_ATOMIC_SUB_LOOP").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => crate::indirect::nvidia(&device),
+            };
+            victory_shader::emit::set_atomic_sub_loops(on);
+            if on {
+                tracing::info!("atomic subtractions on group memory are compare-exchange loops");
+            }
+        }
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

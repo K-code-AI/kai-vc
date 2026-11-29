@@ -168,6 +168,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // And atomic subtractions written as compare-exchange loops, which the
+        // host's vendor decides (`host`): a translation made with the loops must
+        // never be served where they are off, nor the other way about. Keyed only
+        // when on, so caches made without them keep their key.
+        if victory_shader::emit::atomic_sub_loops() {
+            bytes.extend_from_slice(b"VICTORY_ATOMIC_SUB_LOOP=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

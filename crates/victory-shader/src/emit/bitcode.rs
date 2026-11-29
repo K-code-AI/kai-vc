@@ -89,8 +89,15 @@ pub(crate) enum Bin {
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    // (no Sub = 2: DXIL has no atomic subtraction, and the card's compiler
-    // refuses one on LDS; see Lower::lds_sub)
+    // Upstream dropped this in favour of `Lower::lds_sub`, which lowers an LDS
+    // subtraction into data ops (the card's compiler refuses an atomic one
+    // there). Ours is the wider net and a different mechanism: `atomic_subtracts`
+    // below rewrites an atomic subtract - and an atomic add of a value written as
+    // a negation, which is what the title more often emits - into a
+    // compare-exchange loop, and it needs to name the operation it is looking
+    // for. Nothing reaches DXIL holding this variant, so it is a name in our IR,
+    // not an instruction we emit.
+    Sub = 2,
     And = 3,
     Or = 5,
     Xor = 6,

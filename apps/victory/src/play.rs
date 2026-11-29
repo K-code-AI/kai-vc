@@ -1311,7 +1311,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}{note_lines}", line.join(" ")))
+    std::fs::write(&log, format!("# console={console} build=release commit={} switches: {}\n{mods_line}{note_lines}",
+            env!("VICTORY_BUILD"),
+            line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
@@ -1363,6 +1365,29 @@ fn keep_ram() {
         println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
     } else {
         println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+    }
+}
+
+/// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+/// `preload` run on their own: several of these switches are part of the shader cache
+/// key, so translations and pipelines made without them are not the ones a start looks for.
+/// A variable already set stays as it is, and a start's `--set` is not known here (as a
+/// `preload` that `play` runs gets those through the environment it already has).
+pub(crate) fn apply_defaults() {
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    use clap::Parser;
+    let Ok(home) = home() else { return };
+    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    // SAFETY: before anything else is set up: no other thread of ours runs yet.
+    unsafe {
+        for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
+            std::env::set_var(k, v);
+        }
     }
 }
 
