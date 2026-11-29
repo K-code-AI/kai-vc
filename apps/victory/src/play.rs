@@ -938,17 +938,23 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // The first start of this victory.exe (no mark for its bytes yet): every shader is made
     // before the game runs (main.rs calls `preload`), so the driver has them all before the
     // title's first frame instead of making them while the world loads.
-    // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
     // The mark is written here, not by the layer: its `warmup` only runs when
     // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
     // every start would preload again.
+    // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead. That one's mark is
+    // written by the layer (crates\victory-gpu\src\host\menu.rs, `warmup`), which is told the
+    // seconds and nothing else: the launcher has to name the mark, or no mark is ever written
+    // and every start of this exe warms up and starts again.
     let mut preload = false;
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
+    if s.contains_key("VICTORY_WARMUP_RESTART") {
+        // The layer writes that one's mark; give it the path when there is one to write.
+        if let Some(mark) = warmup_mark(&home, &program).filter(|m| !m.exists()) {
+            s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
+        }
+    } else if s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        && let Some(mark) = warmup_mark(&home, &program).filter(|m| !m.exists())
     {
         if let Some(dir) = mark.parent() {
             let _ = std::fs::create_dir_all(dir);
