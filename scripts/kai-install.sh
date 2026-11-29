@@ -20,9 +20,12 @@ dst="$GAME/victory.exe"
 
 # The markers are strings only recent builds contain. A target without them is
 # an old build, which is how a whole evening of testing came to prove nothing.
+# Chosen again after the 2026-11-29 sync with upstream main: VICTORY_PRESENT_QUEUE
+# and VICTORY_SWEEP_CARD_FIRST are gone from upstream's design (the present thread
+# is being redone as their #2346), so asking for them would refuse a good build.
 have() { grep -ac -- "$1" "$2" 2>/dev/null || true; }
 missing=""
-for s in VICTORY_PLANE_SAME VICTORY_PRESENT_QUEUE VICTORY_SWEEP_CARD_FIRST 'timeout /t 3 /nobreak'; do
+for s in 'timeout /t 3 /nobreak' VICTORY_ATOMIC_SUB_LOOP 'build=release commit=' VICTORY_ASYNC_QUEUE; do
   [ "$(have "$s" "$src")" -gt 0 ] || missing="$missing $s"
 done
 [ -z "$missing" ] || { echo "refusing: the new build itself lacks:$missing"; exit 1; }
@@ -31,7 +34,7 @@ before=""
 if [ -f "$dst" ]; then
   before=$(md5sum "$dst" | cut -c1-32)
   old_missing=""
-  for s in VICTORY_PLANE_SAME 'timeout /t 3 /nobreak'; do
+  for s in 'timeout /t 3 /nobreak' 'build=release commit='; do
     [ "$(have "$s" "$dst")" -gt 0 ] || old_missing="$old_missing $s"
   done
   bak="$GAME/victory.exe.pre-install-$(date +%m%d-%H%M)-${before:0:8}"
