@@ -142,6 +142,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_no_hit() {
             bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
         }
+        // So is the node test that misses every node (`VICTORY_BVH_MISS=1`), by
+        // whether it is on: `VICTORY_BVH_BUILDER=1` (the F1 menu's ray tracing)
+        // turns it off, and keyed by the switch alone a run with the builder on
+        // was served the misses cached by a run with it off.
+        if victory_shader::emit::bvh_miss() {
+            bytes.extend_from_slice(b"VICTORY_BVH_MISS=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

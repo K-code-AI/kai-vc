@@ -461,6 +461,8 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            #[cfg(all(windows, feature = "diagnostics"))]
+            crate::timeline::list_thread();
             loop {
                 let recording = {
                     let mut ready = held(&READY);

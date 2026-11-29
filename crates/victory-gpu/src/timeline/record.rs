@@ -363,9 +363,32 @@ pub(crate) fn title_thread() {
     }
 }
 
+/// Our threads that translate the title's lists ([`crate::list::thin`]),
+/// noted once as each starts; sampled beside the title's with
+/// `VICTORY_TIMELINE_LISTS=1`, for where their time goes (no span of ours
+/// says what inside a list call is slow).
+static LISTS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+
+/// This thread translates lists: sampled with `VICTORY_TIMELINE_LISTS=1`.
+pub(crate) fn list_thread() {
+    let id = thread();
+    for place in &LISTS {
+        if place.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Whether [`LISTS`] are sampled too (`VICTORY_TIMELINE_LISTS=1`).
+fn lists_sampled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_LISTS").is_some_and(|v| v == "1"))
+}
+
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). With [`lists_sampled`] our
+/// list threads too.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -376,8 +399,13 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    let lists: &[AtomicU32] = if lists_sampled() { &LISTS } else { &[] };
+    // With the list threads: real call stacks, walked on a copy of the
+    // stack after the thread runs on ([`unwound`]). Made here, before any
+    // thread is paused: nothing is allocated while one is.
+    let mut copy = if lists_sampled() { vec![0u8; STACK_COPY + STACK_SLACK] } else { Vec::new() };
     while on() {
-        for place in &TITLES {
+        for place in TITLES.iter().chain(lists) {
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
                 continue;
@@ -392,6 +420,13 @@ fn sample() {
                 }
             };
             if thread.is_null() {
+                continue;
+            }
+            if !copy.is_empty() {
+                if let Some((at, frames)) = unwound(thread, &mut copy) {
+                    let t = ticks();
+                    put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+                }
                 continue;
             }
             let mut words = [0usize; 64];
@@ -435,6 +470,99 @@ fn sample() {
         // SAFETY: opened above.
         unsafe { CloseHandle(handle) };
     }
+}
+
+/// Bytes of a paused thread's stack copied for [`unwound`].
+const STACK_COPY: usize = 64 << 10;
+/// Zeros after the copy: an unwind step that reads a little past what was
+/// copied reads them, not memory of no one's.
+const STACK_SLACK: usize = 16 << 10;
+
+/// Where `thread` is and the return addresses of its calls, innermost
+/// first: the thread is paused only while its registers and up to
+/// [`STACK_COPY`] bytes of its stack are copied into `copy`, and the walk
+/// is made on the copy once it runs on (Windows' unwinding takes locks the
+/// paused thread may hold). A frame that keeps a register pointing into
+/// its stack is moved into the copy with it; a frame the walk cannot read
+/// ends the stack.
+fn unwound(thread: *mut std::ffi::c_void, copy: &mut [u8]) -> Option<(usize, [usize; DEPTH])> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+    // SAFETY: zeroed is a valid CONTEXT; the thread is another one of this
+    // process, paused only for the copy, during which nothing here
+    // allocates or locks (`VirtualQuery` is a call into the kernel).
+    let (mut context, sp, copied) = unsafe {
+        let mut context = Aligned(std::mem::zeroed());
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        if SuspendThread(thread) == u32::MAX {
+            return None;
+        }
+        let mut copied = 0;
+        let mut sp = 0;
+        if GetThreadContext(thread, &mut context.0) != 0 {
+            sp = context.0.Rsp as usize;
+            let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(sp as *const _, &mut region, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+                let end = region.BaseAddress as usize + region.RegionSize;
+                copied = end.saturating_sub(sp).min(STACK_COPY);
+                std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr(), copied);
+            }
+        }
+        ResumeThread(thread);
+        (context, sp, copied)
+    };
+    if copied == 0 {
+        return None;
+    }
+    copy[copied..].fill(0);
+    let at = context.0.Rip as usize;
+    let low = copy.as_ptr() as usize;
+    let high = low + copied;
+    // Registers that point into the copied stack point into the copy.
+    let moved = |r: &mut u64| {
+        let v = *r as usize;
+        if v >= sp && v < sp + copied {
+            *r = (v - sp + low) as u64;
+        }
+    };
+    let c = &mut context.0;
+    for r in [&mut c.Rsp, &mut c.Rbp, &mut c.Rbx, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15] {
+        moved(r);
+    }
+    let mut frames = [0usize; DEPTH];
+    for frame in frames.iter_mut() {
+        let rsp = c.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut base = 0u64;
+        // SAFETY: a lookup in the process's own tables of functions.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut()) };
+        if entry.is_null() {
+            // A leaf function: the return address is on top of the stack.
+            // SAFETY: inside the copy (checked above).
+            c.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            c.Rsp += 8;
+        } else {
+            let mut data = std::ptr::null_mut();
+            let mut frame_at = 0u64;
+            // SAFETY: the context's stack is the copy, with zeros after it
+            // for reads a little past it.
+            unsafe {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, entry, c, &mut data, &mut frame_at, std::ptr::null_mut())
+            };
+        }
+        if c.Rip == 0 {
+            break;
+        }
+        *frame = c.Rip as usize;
+    }
+    Some((at, frames))
 }
 
 /// `frames` among the stacks: its place, plus one.

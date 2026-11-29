@@ -1472,6 +1472,7 @@ fn lds_lane_private_with_rtn_atomic_executes_wave32_on_hardware() {
 /// shared uniform address, lowering keeps `WaveSize(64)` and does NOT unsafely lower to 32.
 #[test]
 fn lds_shared_returning_atomic_stays_wave64() {
+    let _strict = super::lds::strict_for_test();
     let v_mov_k = |d: u8, k: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(128 + k);
     let mut inner = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
     inner.extend(ds_enc_w(0x20, 0, 0, 2, 3, 0, 4));
