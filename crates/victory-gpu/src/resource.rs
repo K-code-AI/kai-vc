@@ -1312,8 +1312,9 @@ pub(crate) struct HostTexture {
     /// every texture of every draw is asked about).
     flags: u32,
     /// Backed by physical-page aliased Tier-2 heap tiles (`crate::alias_rt`):
-    /// requires D3D12 aliasing barriers on write transitions.
-    pub(crate) aliased_rt: bool,
+    /// tracks its physical `(section, page_ranges)` so barriers only retire
+    /// genuinely overlapping aliases and keep textures in `COMMON` between lists.
+    pub(crate) alias_extent: Option<crate::alias_rt::AliasExtent>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1900,11 +1901,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), false),
+        let (texture, alias_extent) = match texture {
+            Some(texture) => (Some(texture), None),
             None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, false),
+                Some((t, extent)) => (Some(t), extent),
+                None => (None, None),
             },
         };
         let Some(texture) = texture else {
@@ -1915,8 +1916,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
-            None if aliased_rt => HostTexture::new_aliased_rt(texture, state),
-            None => HostTexture::new(texture, state),
+            None => match alias_extent {
+                Some(extent) => HostTexture::new_aliased_rt(texture, extent),
+                None => HostTexture::new(texture, state),
+            },
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
@@ -3556,23 +3559,23 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
-            aliased_rt: false,
+            alias_extent: None,
         }
     }
 
     /// A physical-page aliased transient render target/depth/UAV texture
-    /// (`crate::alias_rt`): physical heap bytes are tracked in `alias_rt`, so
-    /// individual aliases are counted as 0 bytes in `HOST_TEXTURES[1]`.
+    /// (`crate::alias_rt`): created in `D3D12_RESOURCE_STATE_COMMON` (`0`), with
+    /// physical heap bytes tracked in `alias_rt` rather than `HOST_TEXTURES[1]`.
     fn new_aliased_rt(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        state: u32,
+        extent: crate::alias_rt::AliasExtent,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
             texture,
-            state: std::sync::atomic::AtomicU32::new(state),
+            state: std::sync::atomic::AtomicU32::new(0),
             bytes: 0,
             filled: false,
             tiled: None,
@@ -3582,7 +3585,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
-            aliased_rt: true,
+            alias_extent: Some(extent),
         }
     }
 
@@ -3608,7 +3611,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
-            aliased_rt: false,
+            alias_extent: None,
         }
     }
 }
@@ -3711,7 +3714,7 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Option<crate::alias_rt::AliasExtent>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
@@ -3784,7 +3787,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false));
+        return Some((t, None));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -3792,19 +3795,16 @@ fn host_texture_as(
         && !fills(desc)
         && let Some((addr, xbox_bytes)) = alias
     {
-        let initial_state = D3D12_RESOURCE_STATES(
-            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-        );
         // SAFETY: `d` has PC layout matching `D3D12_RESOURCE_DESC`; `clear_value` matches `D3D12_CLEAR_VALUE`.
         let d3d_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
         let d3d_clear = clear_value
             .as_ref()
             .map(|v| unsafe { &*std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>() });
-        if let Some(t) = crate::alias_rt::try_create(host, d3d_desc, initial_state, d3d_clear, addr, xbox_bytes) {
+        if let Some((t, extent)) = crate::alias_rt::try_create(host, d3d_desc, d3d_clear, addr, xbox_bytes) {
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, true));
+            return Some((t, Some(extent)));
         }
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -3857,7 +3857,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
     }
-    texture.map(|t| (t, false))
+    texture.map(|t| (t, None))
 }
 
 /// The host copy of title texture `this` if it is made and was made
