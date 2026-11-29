@@ -397,6 +397,12 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // Series S: its render targets held 0.8 to 1.45 GB, never half of the 3,072 MB kept for them,
+    // so the room was never given back and new textures waited the whole session (12 GB card,
+    // 2026-11-28: 1.6 to 2.2 GB kept). 1,536 MB is about what they take.
+    if series_s {
+        set("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "1536");
+    }
     set("VICTORY_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("VICTORY_MENU_")) {
         if v.is_empty() {
@@ -1112,6 +1118,8 @@ mod tests {
         let dir = Path::new(r"C:\nvidia");
         let (s, series_s) = settings(&options(), &[], Some(dir));
         assert!(!series_s);
+        // the Series X leaves the targets' room to the layer
+        assert_eq!(s.get("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), None);
         for (k, v) in SETTINGS {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
         }
@@ -1182,6 +1190,8 @@ mod tests {
         assert_eq!(get("VICTORY_NATIVE_1440P"), None);
         assert_eq!((get("VICTORY_DLSS_MODE"), get("VICTORY_FRAMEGEN_X")), (Some("performance"), Some("6")));
         assert_eq!(get("VICTORY_TEXTURE_ROOM_PERCENT"), Some("80"));
+        // the Series S keeps 1,536 MB for render targets, not the layer's 3,072
+        assert_eq!(get("VICTORY_CARD_ROOM_FOR_TARGETS_MB"), Some("1536"));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
