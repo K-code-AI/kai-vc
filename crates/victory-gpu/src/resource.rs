@@ -2159,6 +2159,24 @@ fn first_upload_decision(
     // one that finds no usable range makes the pool ask for a new block. So
     // over budget an upload must fit in a free range that exists now
     // (`widest_free`).
+    //
+    // Two cases on an 8 GB card (RTX 4060 Ti, budget 6.8 GB; docs/8gb-cards.md)
+    // where that still let the card grow past its budget for good:
+    // - A texture whose size the caller does not know: `reserve` 1, a texture
+    //   object of the title's rather than one placed in its memory, which gets
+    //   a copy of its own, not a piece of the free ranges. Weighed as a byte it
+    //   always fit: 6.0 to 8.3 GB in use in ten minutes, 34,108 first uploads
+    //   allowed and 11 refused in five seconds.
+    // - A card past its budget by more than the free ranges hold: those ranges
+    //   are what slot eviction just gave back to bring the card down, and
+    //   filling them again at once kept it over. 125,675 first uploads went
+    //   into them in 18 minutes while in use rose from 7.7 to 9.9 GB; the
+    //   system then paged the card and frames took 89 ms on the GPU (5 fps).
+    // Past the budget neither is admitted; a face that fits a free range while
+    // the card is over by less than those ranges hold still is.
+    if used >= budget && (reserve <= 1 || used.saturating_sub(free_blocks) >= budget) {
+        return FirstUpload::WholeCard;
+    }
     let new_card_bytes = reserve.saturating_sub(free_blocks);
     let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
     if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
@@ -6248,8 +6266,10 @@ float4 lit() : SV_Target { return 1.0; }
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
-        // A range it fits in takes no new card memory: still admitted.
-        assert_eq!(decide(reserve), super::FirstUpload::Allow);
+        // A range it fits in takes no new card memory, but 2.3 GB past the
+        // budget with 16 MiB free those ranges are what eviction gives back to
+        // bring the card down: not filled again (an 8 GB card stayed 3 GB over).
+        assert_eq!(decide(reserve), super::FirstUpload::WholeCard);
     }
 
     /// After the stale reserve is gone, the fresh retest still held 25,717
@@ -6304,6 +6324,38 @@ float4 lit() : SV_Target { return 1.0; }
         );
         assert_eq!(
             super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
+            super::FirstUpload::Allow
+        );
+    }
+    /// A room line of an RTX 4060 Ti 8 GB run (frame generation on): 8,274 MB
+    /// in use against a 6,815 MB budget, 2 MB free in texture blocks, 4,792 MB
+    /// in texture copies under a 5,196 MB face ceiling. A texture of unknown
+    /// size (weighed as one byte) was allowed and the card kept growing.
+    #[test]
+    fn past_the_budget_a_texture_of_unknown_size_is_not_admitted() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6815 * MIB;
+        let used = 8274 * MIB;
+        let memory = Some([budget, used, 0, 0]);
+        let free = 2 * MIB;
+        let filled = 4792 * MIB;
+        let decide = |reserve| super::first_upload_decision(memory, reserve, false, false, 128, filled, 0, free, free);
+        assert_eq!(decide(1), super::FirstUpload::WholeCard);
+        // 1.4 GB past the budget with 2 MB free: not even what fits the free
+        // ranges (slot eviction's, which were filled again at once).
+        assert_eq!(decide(64 * 1024), super::FirstUpload::WholeCard);
+        assert_eq!(decide(4 * MIB), super::FirstUpload::WholeCard);
+        // Just past the budget with 893 MB free in blocks (the 00:47:46 line
+        // the free-range rule was made for): a face that fits there goes in.
+        let near = Some([budget, 7000 * MIB, 0, 0]);
+        assert_eq!(
+            super::first_upload_decision(near, MIB, false, false, 128, filled, 0, 893 * MIB, 893 * MIB),
+            super::FirstUpload::Allow
+        );
+        // Under the budget the unknown size is still let through as before.
+        let under = Some([budget, 5000 * MIB, 0, 0]);
+        assert_eq!(
+            super::first_upload_decision(under, 1, false, false, 128, filled, 0, free, 0),
             super::FirstUpload::Allow
         );
     }
