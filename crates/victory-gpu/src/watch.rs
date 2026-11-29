@@ -3360,7 +3360,26 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    let mut g = title_memory_changed(at, len);
+    open(&mut g, at, at.saturating_add(len));
+    // A view is there now: what was known of the place as a hole is not true
+    // of it any more. A block held as a known hole is never asked about
+    // (`guard` leaves held blocks out), so a texture whose placeholder was
+    // guarded before the title mapped its pages was told "known, nothing
+    // there" until `look_at_holes` reached it, a hundredth of the holes at a
+    // time: 156 textures "waiting for their memory" where none should wait,
+    // and people as blobs until the holes came round (2026-11-29, RTX 5090
+    // under Proton). As `kernel_writing` forgets for the kernel's writes.
+    if known_holes() {
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        for block in g.held.range(first..last).collect::<Vec<_>>() {
+            g.held.remove(block);
+            PUBLISHED.clear(block);
+        }
+        for block in g.absent.range(first..last).collect::<Vec<_>>() {
+            g.absent.remove(block);
+        }
+    }
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
