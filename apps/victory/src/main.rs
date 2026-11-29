@@ -584,6 +584,9 @@ fn show_config() -> Result<()> {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
+    // So "which build is this" is answerable on the machine it runs on - the same
+    // value a run's log header carries and a crash can be checked against.
+    println!("build       : {}", env!("VICTORY_BUILD"));
     println!(
         "config file : {}",
         cfg.source

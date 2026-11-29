@@ -984,8 +984,18 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         println!("Beside this program, loaded in its place by Windows: {} (a mod, e.g. MFG Unlocker).", mods.join(", "));
         format!("# beside victory.exe (mods, loaded instead of Windows' own): {}\n", mods.join(" "))
     };
-    std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
-        .with_context(|| format!("writing {}", log.display()))?;
+    // `commit=` carries the build. A log and a crash dump from the same run can
+    // only be read together if they say which program they came from, and a
+    // minidump from Wine carries no debug records to say it any other way.
+    std::fs::write(
+        &log,
+        format!(
+            "# console={console} build=release commit={} switches: {}\n{mods_line}",
+            env!("VICTORY_BUILD"),
+            line.join(" ")
+        ),
+    )
+    .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 

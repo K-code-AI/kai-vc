@@ -14,4 +14,30 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
+
+    // Which commit this program came from, carried in the program.
+    //
+    // A run's log said only `build=release`, and a minidump written by Wine carries
+    // no debug records at all, so the three crash dumps on one machine could not be
+    // attributed to any build: their victory.exe was 19,468,288 bytes mapped and no
+    // build here was. The commit says which build a log or a dump came from, and a
+    // modified tree says `-dirty` rather than claiming a commit it does not match.
+    // No `git` (a source tarball, a build outside the checkout) is not an error:
+    // the value is then `unknown`.
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+    let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
+    println!(
+        "cargo:rustc-env=VICTORY_BUILD={hash}{}",
+        if dirty { "-dirty" } else { "" }
+    );
+    // So the value follows the checkout and not merely this file.
+    if std::path::Path::new("../../.git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=../../.git/HEAD");
+    }
 }
