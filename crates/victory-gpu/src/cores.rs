@@ -131,6 +131,34 @@ fn carve_core(sets: &[(u32, u8, u8, u8)], group: &[u32]) -> Option<(u32, Vec<u32
     (!others.is_empty()).then_some((primary_id, others))
 }
 
+/// Hybrid CPU split: (fast P-core sets, slow E-core sets), if the CPU has multiple efficiency classes.
+fn hybrid_halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static HYBRID: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    HYBRID.get_or_init(|| {
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        let fast = fast_of(&classes);
+        if fast.is_empty() {
+            return None;
+        }
+        let slow: Vec<u32> = sets.iter().filter(|s| !fast.contains(&s.0)).map(|s| s.0).collect();
+        (!slow.is_empty()).then_some((fast, slow))
+    }).as_ref()
+}
+
+/// On hybrid CPUs (e.g. Intel P-cores + E-cores), carves one dedicated physical P-core
+/// (both SMT siblings removed from helpers) for `victory-submit`, unless `VICTORY_SUBMIT_CORE=0`.
+fn fast_carved() -> Option<&'static (u32, Vec<u32>)> {
+    static CARVED: std::sync::OnceLock<Option<(u32, Vec<u32>)>> = std::sync::OnceLock::new();
+    CARVED.get_or_init(|| {
+        if submit_core_mode() == SubmitCore::Off {
+            return None;
+        }
+        let (fast, _) = hybrid_halves()?;
+        carve_core(&cpu_sets(), fast)
+    }).as_ref()
+}
+
 /// This PC's [`split`].
 fn halves() -> Option<&'static (Vec<u32>, Vec<u32>)> {
     static HALVES: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
@@ -263,10 +291,13 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the half the process was not put on ([`place_process`]) or on E-cores on hybrid CPUs. Parking goes before it.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let rest = placed()
+        .map(|(_, r)| r.as_slice())
+        .or_else(|| (stage() > 0).then(|| hybrid_halves().map(|(_, s)| s.as_slice())).flatten());
+    let Some(rest) = rest else { return };
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -299,18 +330,22 @@ pub(crate) fn keep_submit_core(what: &str) {
         THREAD_PRIORITY_HIGHEST,
     };
     keep_on_fast_cores(what);
+    let hybrid_id = fast_carved().map(|&(id, _)| id).unwrap_or(0);
     let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
         Some(p) => p.clamp(-2, 2),
-        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
+        None => if PLACED.load(std::sync::atomic::Ordering::Acquire) || hybrid_id != 0 { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_ABOVE_NORMAL },
     };
     // SAFETY: our own thread.
     unsafe { SetThreadPriority(GetCurrentThread(), prio) };
-    let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+    let id = {
+        let vcache_id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
+        if vcache_id != 0 { vcache_id } else { hybrid_id }
+    };
     if id != 0 {
         let ids = [id];
         // SAFETY: our own thread and a valid system CPU set id.
         if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
+            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated P-core (VICTORY_SUBMIT_CORE)");
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
@@ -364,6 +399,9 @@ fn ask(what: &str, from: u32) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
+        if let Some((_, remaining_fast)) = fast_carved() {
+            return (remaining_fast.clone(), sets.len());
+        }
         let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
         (fast_of(&classes), sets.len())
     });

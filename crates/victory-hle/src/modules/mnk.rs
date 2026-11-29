@@ -188,35 +188,25 @@ fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
 
 impl Mouse {
     fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
-        if delta != [0, 0] {
-            self.last_motion = Some(now);
-        }
-        if self
-            .last_motion
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(40))
-        {
+        if delta == [0, 0] {
             self.velocity = [0.0; 2];
             self.stick = [0.0; 2];
             return;
         }
-        let seconds = elapsed.as_secs_f32();
-        let weight = 1.0 - (-seconds / 0.020).exp();
-        // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
-        for (v, d) in self
-            .velocity
-            .iter_mut()
-            .zip([delta[0] as f32, -(delta[1] as f32)])
-        {
-            let target = d * sensitivity * 0.008 / seconds;
-            *v += weight * (target - *v);
-        }
+        self.last_motion = Some(now);
+        let seconds = elapsed.as_secs_f32().max(0.001);
+        // Direct 1:1 linear velocity mapping with zero smoothing lag or artificial deadzone step.
+        self.velocity = [
+            (delta[0] as f32) * sensitivity * 0.008 / seconds,
+            -(delta[1] as f32) * sensitivity * 0.008 / seconds,
+        ];
         let length = self.velocity[0].hypot(self.velocity[1]);
-        if length <= 0.001 {
+        if length <= f32::EPSILON {
             self.stick = [0.0; 2];
+        } else if length > 1.0 {
+            self.stick = [self.velocity[0] / length, self.velocity[1] / length];
         } else {
-            // Map small movements beyond the controller dead zone, retaining direction.
-            let gain = (0.24 + 0.76 * length.min(1.0)) / length;
-            self.stick = self.velocity.map(|v| v * gain);
+            self.stick = self.velocity;
         }
     }
 }
@@ -285,15 +275,13 @@ mod tests {
         let start = Instant::now();
         let dt = Duration::from_millis(8);
         m.update_look([1, 0], start, dt, 0.135);
-        assert!(m.stick[0] > 0.24);
-        for i in 1..12 {
-            m.update_look([20, -20], start + dt * i, dt, 0.135);
-        }
+        assert!((m.stick[0] - 0.135).abs() < 0.001);
+        assert_eq!(m.stick[1], 0.0);
+        m.update_look([20, -20], start + dt, dt, 0.135);
         assert!((m.stick[0] - m.stick[1]).abs() < 0.001);
         assert!((m.stick[0].hypot(m.stick[1]) - 1.0).abs() < 0.001);
-        m.update_look([0, 0], start + dt * 12, dt, 0.135);
-        assert!(m.stick[0] > 0.0);
-        m.update_look([0, 0], start + dt * 17, dt, 0.135);
+        // Immediate zero-latency stop when mouse stops moving
+        m.update_look([0, 0], start + dt * 2, dt, 0.135);
         assert_eq!(m.stick, [0.0; 2]);
     }
 
