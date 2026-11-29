@@ -345,7 +345,10 @@ pub(crate) fn keep_submit_core(what: &str) {
         let ids = [id];
         // SAFETY: our own thread and a valid system CPU set id.
         if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated P-core (VICTORY_SUBMIT_CORE)");
+            if on_wine() {
+                affined(&ids);
+            }
+            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
         } else {
             tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
         }
@@ -386,6 +389,43 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// Whether this is Wine (its ntdll exports `wine_get_version`), as the
+/// runtime's xmem asks.
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(windows_sys::w!("ntdll.dll"));
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    })
+}
+
+/// Under Wine, `SetThreadSelectedCpuSets` is kept and nothing more: a thread
+/// asked for the fast cores ran over ten processors, E-cores among them
+/// (probed on a 13900K under wine-staging 11.22, 2026-11-29), while
+/// `SetThreadAffinityMask` holds. So there the request is backed by the
+/// mask of the sets' logical processors — a hard one, which is why only
+/// the threads a frame waits for, and those they share their work with,
+/// take it ([`ask`]'s stages 1 and 2): the many threads ahead of a frame
+/// keep floating, to the idle silicon of the slow cores. Nothing elsewhere:
+/// Windows honours the sets as its scheduler's preference.
+fn affined(ids: &[u32]) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    if ids.is_empty() {
+        return;
+    }
+    let mut mask = 0usize;
+    for (_, _, logical, _) in cpu_sets().into_iter().filter(|s| ids.contains(&s.0)) {
+        mask |= 1usize << logical;
+    }
+    // SAFETY: our own thread and a mask of processors of the process's group.
+    unsafe {
+        if SetThreadAffinityMask(GetCurrentThread(), mask) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "the thread could not be bound to the fast cores");
+        }
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     if let Some(priority) = helper_priority() {
@@ -413,6 +453,12 @@ fn ask(what: &str, from: u32) {
     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
     if ok == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+    } else if from <= 2 && on_wine() {
+        // One hyper-thread of each fast core (the ids are in logical order):
+        // the title's own threads keep the siblings, and all the slow cores.
+        let share: Vec<u32> = fast.iter().step_by(2).copied().collect();
+        affined(&share);
+        tracing::info!(what, fast = fast.len(), of, bound = share.len(), "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not; under Wine by an affinity mask of that many hyper-threads)");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
     }
