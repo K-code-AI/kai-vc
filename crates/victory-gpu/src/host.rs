@@ -2619,6 +2619,14 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+/// Optional table-driven compare pipeline and its in-flight job entries.
+struct CardBatch {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    jobs: (ID3D12Resource, usize, u64), // upload resource, mapping, capacity in bytes
+    taken: u32, // entries held by unretired plans
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -2634,15 +2642,7 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    /// Batched piece-table variant ([`CARD_COMPARE_BATCH`]): collapses many
-    /// scattered spans of one copy into a single dispatch.
-    batch_root: ID3D12RootSignature,
-    batch_pso: ID3D12PipelineState,
-    /// Persistent upload ring of `[piece, out_at_bytes]` job entries read by
-    /// [`CARD_COMPARE_BATCH`] (buffer, mapping, bytes).
-    jobs: (ID3D12Resource, usize, u64),
-    /// Job entries in `jobs` taken by plans still in flight.
-    jobs_taken: u32,
+    batch: Option<CardBatch>,
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2863,6 +2863,19 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 "#;
+
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn card_compare_batch_is_optional() {
+    let host = host().expect("D3D12 host required");
+    let disabled = host.make_card_work_with(false, |_| panic!("batch setup ran while disabled")).unwrap();
+    assert!(disabled.batch.is_none());
+    let refused = host.make_card_work_with(true, |_| Err(windows::core::Error::empty())).unwrap();
+    assert!(refused.batch.is_none());
+    let enabled = host.make_card_work_with(true, Host::make_card_batch).unwrap();
+    assert!(enabled.batch.is_some());
+}
+
 
 /// Whether multi-span rehash and compare passes on a carded copy are batched
 /// through [`CARD_COMPARE_BATCH`] (`VICTORY_CARD_BATCH=0`: off, per-span
@@ -5111,18 +5124,41 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        // The system's compiler, then DXC (Wine's builtin refuses it).
-        let code = crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1")?;
+        self.make_card_work_with(card_batch(), Self::make_card_batch)
+    }
+
+    fn make_card_batch(&self) -> windows::core::Result<CardBatch> {
+        const JOBS: u64 = 2 << 20;
         let batch_code = crate::hlsl::compile_for("card compare batch", CARD_COMPARE_BATCH, "main", "cs_5_1")?;
-        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.
-        const RESULTS: u64 = 1 << 20;
-        const JOBS: u64 = RESULTS * 2;
-        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
-        name(&differs, || "card compare results".into());
         let (jobs, jobs_data) = self.upload_buffer_own(JOBS).ok_or_else(windows::core::Error::empty)?;
         name(&jobs, || "card compare batch jobs".into());
+        // SAFETY: the blob owns the shader and embedded signature bytes.
+        unsafe {
+            let batch_bytes = batch_code.as_slice();
+            let batch_root: ID3D12RootSignature = self.device.CreateRootSignature(0, batch_bytes)?;
+            let batch_pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&batch_root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: batch_bytes.as_ptr().cast(),
+                    BytecodeLength: batch_bytes.len(),
+                },
+                ..Default::default()
+            })?;
+            #[cfg(feature = "diagnostics")]
+            name(&batch_pso, || crate::replay::play::COMPARE_BATCH.into());
+            Ok(CardBatch { root: batch_root, pso: batch_pso, jobs: (jobs, jobs_data as usize, JOBS), taken: 0 })
+        }
+    }
+
+    fn make_card_work_with(&self, enabled: bool, make_batch: impl FnOnce(&Self) -> windows::core::Result<CardBatch>) -> windows::core::Result<CardWork> {
+        // The system's compiler, then DXC (Wine's builtin refuses it).
+        let code = crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1")?;
+        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
+        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
+        // in one submission.
+        const RESULTS: u64 = 1 << 20;
+        let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        name(&differs, || "card compare results".into());
         // SAFETY: the blobs' own bytes; each root signature is inside its
         // shader.
         unsafe {
@@ -5136,30 +5172,27 @@ impl Host {
                 },
                 ..Default::default()
             })?;
-            let batch_bytes = batch_code.as_slice();
-            let batch_root: ID3D12RootSignature = self.device.CreateRootSignature(0, batch_bytes)?;
-            let batch_pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&batch_root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: batch_bytes.as_ptr().cast(),
-                    BytecodeLength: batch_bytes.len(),
-                },
-                ..Default::default()
-            })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
-            #[cfg(feature = "diagnostics")]
-            name(&batch_pso, || crate::replay::play::COMPARE_BATCH.into());
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
-                batch_root,
-                batch_pso,
-                jobs: (jobs, jobs_data as usize, JOBS),
-                jobs_taken: 0,
+                batch: if enabled {
+                    match make_batch(self) {
+                        Ok(batch) => Some(batch),
+                        Err(error) => {
+                            // A lost device is not a usable single-pass fallback.
+                            self.device.GetDeviceRemovedReason()?;
+                            tracing::warn!(%error, "card compare batching unavailable; using single-span passes");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                },
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
@@ -5297,10 +5330,7 @@ impl Host {
                         list.ResourceBarrier(&sent);
                     }
                     let mut bound_batch: Option<bool> = None;
-                    let batch_enabled = card_batch();
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
-                    let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
-                    let jobs_cap = (work.jobs.2 / 8) as u32;
                     for (shadow, ranges) in &dirty {
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
                             continue;
@@ -5328,29 +5358,32 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let batch_pieces = (batch_enabled && runs.len() > 1)
+                        let batch_pieces = (runs.len() > 1)
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
-                            .filter(|&t| t <= jobs_cap - work.jobs_taken);
-                        if let Some(total_pieces) = batch_pieces {
+                            .and_then(|n| {
+                                let batch = work.batch.as_mut()?;
+                                (n <= (batch.jobs.2 / 8) as u32 - batch.taken).then_some((batch, n))
+                            });
+                        if let Some((batch, total_pieces)) = batch_pieces {
                             if bound_batch != Some(true) {
-                                list.SetComputeRootSignature(&work.batch_root);
-                                list.SetPipelineState(&work.batch_pso);
-                                list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                                list.SetComputeRootSignature(&batch.root);
+                                list.SetPipelineState(&batch.pso);
+                                list.SetComputeRootShaderResourceView(2, batch.jobs.0.GetGPUVirtualAddress());
                                 list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                 bound_batch = Some(true);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                             list.SetComputeRootUnorderedAccessView(3, before_gpu);
-                            let first_job = work.jobs_taken;
-                            let mut out = (work.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                            let first_job = batch.taken;
+                            let mut out = (batch.jobs.1 as *mut [u32; 2]).add(first_job as usize);
                             for run in &runs {
                                 for p in 0..run.pieces {
                                     out.write([run.first + p, 0]);
                                     out = out.add(1);
                                 }
                             }
-                            work.jobs_taken = first_job + total_pieces;
+                            batch.taken = first_job + total_pieces;
                             let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
                             CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         } else {
@@ -5462,7 +5495,7 @@ impl Host {
                         },
                     }]);
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
-                    if card_batch() {
+                    if let Some(batch) = work.batch.as_mut() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
                         #[derive(PartialEq, Eq)]
@@ -5498,19 +5531,19 @@ impl Host {
                                 groups.push((key, u64::from(r.span.pieces), vec![idx]));
                             }
                         }
-                        let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
-                        let jobs_cap = (work.jobs.2 / 8) as u32;
+                        let jobs_gpu = batch.jobs.0.GetGPUVirtualAddress();
+                        let jobs_cap = (batch.jobs.2 / 8) as u32;
                         let mut bound_batch: Option<bool> = None;
                         let mut last_bound = (0u64, 0u64);
                         for (key, total_pieces_u64, indices) in groups {
                             let batch_pieces = (indices.len() > 1)
                                 .then(|| u32::try_from(total_pieces_u64).ok())
                                 .flatten()
-                                .filter(|&t| t <= jobs_cap - work.jobs_taken);
+                                .filter(|&t| t <= jobs_cap - batch.taken);
                             if let Some(total_pieces) = batch_pieces {
                                 if bound_batch != Some(true) {
-                                    list.SetComputeRootSignature(&work.batch_root);
-                                    list.SetPipelineState(&work.batch_pso);
+                                    list.SetComputeRootSignature(&batch.root);
+                                    list.SetPipelineState(&batch.pso);
                                     list.SetComputeRootShaderResourceView(2, jobs_gpu);
                                     list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                                     bound_batch = Some(true);
@@ -5521,8 +5554,8 @@ impl Host {
                                     list.SetComputeRootUnorderedAccessView(3, key.before_gpu);
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
-                                let first_job = work.jobs_taken;
-                                let mut out = (work.jobs.1 as *mut [u32; 2]).add(first_job as usize);
+                                let first_job = batch.taken;
+                                let mut out = (batch.jobs.1 as *mut [u32; 2]).add(first_job as usize);
                                 for idx in indices {
                                     let r = &plan.ranges[idx];
                                     for p in 0..r.span.pieces {
@@ -5530,7 +5563,7 @@ impl Host {
                                         out = out.add(1);
                                     }
                                 }
-                                work.jobs_taken = first_job + total_pieces;
+                                batch.taken = first_job + total_pieces;
                                 let dispatches =
                                     card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
                                 CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
@@ -5624,7 +5657,9 @@ impl Host {
         // not read yet: the area starts again only when none is out.
         if !relay() || work.out == 0 {
             work.taken = 0;
-            work.jobs_taken = 0;
+            if let Some(batch) = work.batch.as_mut() {
+                batch.taken = 0;
+            }
         }
     }
 
