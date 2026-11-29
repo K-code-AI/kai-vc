@@ -111,6 +111,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// With `VICTORY_WC_BAR=runs` ([`wc_bar_runs`]), of a write-combined title buffer mapped on the
+    /// card: what title memory held when last taken, so that a refresh writes only what changed.
+    reference: Option<Reference>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -118,6 +121,55 @@ pub(crate) struct Shadow {
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
+
+/// The PC's-memory reference of a [`wc_bar_runs`] copy (local change, 2026-11-28): the title's bytes
+/// as last written into the card's mapping. A refresh compares title memory with it and writes only the
+/// dwords the title changed into the mapping, so what shaders wrote elsewhere in a page stays; with
+/// `VICTORY_WC_BAR=1` whole pages went over it (upstream issue #553: the whole screen flickered).
+/// A page is written whole the first time it is taken (seeded).
+struct Reference {
+    bytes: *mut u8,
+    len: usize,
+    /// A bit per page of title memory (from the one the copy starts in): seeded.
+    seeded: Vec<AtomicU64>,
+}
+
+impl Reference {
+    fn new(len: usize, pages: usize) -> Reference {
+        let bytes = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
+        Reference { bytes, len, seeded: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect() }
+    }
+
+    /// Marks page `i` seeded; whether it already was.
+    fn seed(&self, i: usize) -> bool {
+        let bit = 1u64 << (i % 64);
+        self.seeded[i / 64].fetch_or(bit, Ordering::AcqRel) & bit != 0
+    }
+}
+
+impl Drop for Reference {
+    fn drop(&mut self) {
+        // SAFETY: the allocation `new` made, of `len` bytes.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.bytes, self.len)) });
+    }
+}
+
+/// [`Shadow::copy_changed`] for one stretch: the dwords where `title` differs from `held` go into
+/// `held` and `out`; bytes written. `at` is the stretch's title address (for dword alignment).
+fn take_changed_into(at: usize, title: &[u8], held: &mut [u8], out: &mut [u8]) -> usize {
+    let mut written = 0;
+    for (a, n) in word_runs(at, title, held) {
+        held[a..a + n].copy_from_slice(&title[a..a + n]);
+        out[a..a + n].copy_from_slice(&title[a..a + n]);
+        written += n;
+    }
+    written
+}
+
+/// Since the last log line of [`Shadow::copy_changed`]: bytes compared, bytes written as changed,
+/// bytes written whole as first seen.
+static WC_RUNS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static WC_RUNS_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
 /// shaders see.
@@ -2644,7 +2696,16 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// stay in the PC's memory.
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1" || v == "runs"))
+}
+
+/// `VICTORY_WC_BAR=runs` (local change, 2026-11-28): [`wc_bar`] with a reference in the PC's memory
+/// ([`Reference`]) so that refreshes write only the dwords the title changed, and only for copies of
+/// at least `VICTORY_WC_NO_BACK_MIN_KB` ([`wc_no_back_min`]): smaller ones the title reads back keep
+/// two sides (upstream issue #355 / PR #481: exposure and such went stale, the light dark).
+fn wc_bar_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "runs"))
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3660,6 +3721,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            reference: None,
             place: None,
         }
     }
@@ -4837,6 +4899,9 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        if let Some(reference) = &self.reference {
+            return self.copy_changed(reference, from, to);
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -4854,6 +4919,80 @@ impl Shadow {
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// [`Shadow::copy`] of a [`wc_bar_runs`] copy: of title memory `[from, to)`, cut to the buffer, the
+    /// dwords that differ from the reference go into the card's mapping and the reference; a page
+    /// taken for the first time goes whole (its part inside the buffer). What shaders wrote in the
+    /// mapping stays wherever the title did not write.
+    fn copy_changed(&self, reference: &Reference, from: usize, to: usize) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let first_page = start / PAGE;
+        let (mut compared, mut written, mut seeded) = (0u64, 0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let page = at / PAGE;
+                let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+                if !reference.seed(page - first_page) {
+                    let n = hi - lo;
+                    let buf = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(buf.as_mut_ptr(), lo as *const u8, n, false);
+                    // SAFETY: inside the mapping and the reference (both the copy's length); the
+                    // parts of a refresh lie apart.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), self.data.add(lo - start), n);
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), reference.bytes.add(lo - start), n);
+                    }
+                    self.changed(lo - start, hi - start);
+                    seeded += n as u64;
+                } else {
+                    let (a, b) = (at, to.min(hi));
+                    let n = b - a;
+                    let buf = &mut title[..n];
+                    crate::host::copy_mapped(buf.as_mut_ptr(), a as *const u8, n, false);
+                    // SAFETY: as above.
+                    let (held, out) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(reference.bytes.add(a - start), n),
+                            std::slice::from_raw_parts_mut(self.data.add(a - start), n),
+                        )
+                    };
+                    let w = take_changed_into(a, buf, held, out);
+                    if w > 0 {
+                        self.changed(a - start, b - start);
+                    }
+                    compared += n as u64;
+                    written += w as u64;
+                }
+                at = hi;
+            }
+        });
+        WC_RUNS[0].fetch_add(compared, Ordering::Relaxed);
+        WC_RUNS[1].fetch_add(written, Ordering::Relaxed);
+        WC_RUNS[2].fetch_add(seeded, Ordering::Relaxed);
+        let now = crate::host::now_ms();
+        let last = WC_RUNS_LOGGED.load(Ordering::Relaxed);
+        if now >= last + 5000 && WC_RUNS_LOGGED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let [c, w, s] = [0, 1, 2].map(|i| WC_RUNS[i].swap(0, Ordering::Relaxed));
+            tracing::info!(
+                "WC BAR runs (VICTORY_WC_BAR=runs), last 5 s: {:.1} MB compared with the reference, {:.1} MB of it changed and written to the card, {:.1} MB written whole as first seen",
+                c as f64 / 1e6,
+                w as f64 / 1e6,
+                s as f64 / 1e6
+            );
+        }
         to - from
     }
 
@@ -4927,6 +5066,11 @@ impl Shadow {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+        } else if let Some(reference) = &self.reference {
+            // The submission puts these title bytes into the mapping: the reference holds them
+            // too, or the next refresh would see them as changed and write them over shader writes.
+            // SAFETY: inside the reference (the copy's length).
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), reference.bytes.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -5798,6 +5942,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
         if wc_bar()
+            && (!wc_bar_runs() || len >= wc_no_back_min())
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -5813,6 +5958,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
+            if wc_bar_runs() {
+                let pages = (key.0 + len).div_ceil(PAGE as u64) - key.0 / PAGE as u64;
+                shadow.reference = Some(Reference::new(len as usize, pages as usize));
+            }
             *shadow.wc.get_mut() = 2;
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
@@ -7266,5 +7415,56 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod wc_bar_runs_tests {
+    use super::take_changed_into;
+
+    /// The flicker of `VICTORY_WC_BAR=1` (upstream issue #553): a refresh wrote the whole page and took
+    /// back what shaders wrote in it. With the reference, only the dwords the title changed go in.
+    #[test]
+    fn shader_writes_survive_a_refresh_of_their_page() {
+        let at = 0x1_0000;
+        let old: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        // The card: what the title wrote last time, then shaders wrote dwords 10..20 and 900.
+        let mut card = old.clone();
+        for b in &mut card[40..80] {
+            *b = 0xEE;
+        }
+        card[3600..3604].copy_from_slice(&[1, 2, 3, 4]);
+        let mut held = old.clone();
+        // The title now changes dwords 500..502 and one byte of dword 1000.
+        let mut title = old.clone();
+        title[2000..2008].copy_from_slice(&[9; 8]);
+        title[4001] ^= 0xFF;
+        let written = take_changed_into(at, &title, &mut held, &mut card);
+        assert_eq!(written, 8 + 4, "two dwords and one more, whole");
+        assert_eq!(held, title, "the reference holds the title's bytes");
+        assert_eq!(&card[2000..2008], &[9; 8], "the title's change is on the card");
+        assert_eq!(card[4001], title[4001]);
+        assert!(card[40..80].iter().all(|&b| b == 0xEE), "shader writes elsewhere in the page stay");
+        assert_eq!(&card[3600..3604], &[1, 2, 3, 4]);
+        // Nothing changed since: nothing written, the card as it is.
+        let before = card.clone();
+        assert_eq!(take_changed_into(at, &title, &mut held, &mut card), 0);
+        assert_eq!(card, before);
+    }
+
+    /// An unaligned stretch (the scalar path) behaves the same.
+    #[test]
+    fn unaligned_stretch() {
+        let old = vec![0u8; 102];
+        let mut card = old.clone();
+        card[50] = 7;
+        let mut held = old.clone();
+        let mut title = old.clone();
+        title[10] = 5;
+        let written = take_changed_into(0x1002, &title, &mut held, &mut card);
+        assert!(written >= 1 && written <= 4);
+        assert_eq!(card[10], 5);
+        assert_eq!(card[50], 7, "a shader byte outside the changed dword stays");
+        assert_eq!(held[10], 5);
     }
 }
