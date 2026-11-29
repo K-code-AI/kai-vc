@@ -2790,6 +2790,8 @@ pub(crate) static CARD_FIRST_LOOKS: std::sync::atomic::AtomicU64 = std::sync::at
 fn card_rule_first(host_idle: Option<u64>, card: Option<(u64, u64)>, on: bool) -> bool {
     on && host_idle.is_some() && card.is_some_and(|(_, most)| most != u64::MAX && most > 0)
 }
+#[cfg(windows)]
+mod sweep_mapping;
 
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
@@ -2934,20 +2936,8 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        if host_idle.is_some() {
-            // All of the placed texture's range, not just its first page:
-            // a smaller-but-mapped part would be lost with the copy. With
-            // neither end committed this is two queries and no walk
-            // (`texture::mapped_bytes`); a mapped first page answers at
-            // once. Portions mapped between the ends make it skip.
-            let unmapped = r.host.placed.load(Relaxed)
-                && footprint(&r.desc).is_some_and(|f| {
-                    f.size > 0 && crate::texture::mapped_bytes(r.data().cast_const(), f.size as usize) == 0
-                });
-            if !unmapped {
-                // Mapped, hot: the card's rule still decides when it may go.
-                continue;
-            }
+        if host_idle.is_some() && !r.host.placed.load(Relaxed) {
+            continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -2957,6 +2947,16 @@ pub(crate) fn let_go_idle() {
                     && crate::host::references(&host.texture) == 1
             });
             if idle {
+                // Prove the whole footprint absent, not just both ends. Keep
+                // the mapping stable through detachment, not through unstage.
+                let mapping = if host_idle.is_some() {
+                    let Some(guard) = sweep_mapping::of(r) else { continue };
+                    Some(guard)
+                } else {
+                    None
+                };
+                let detached = made.take();
+                drop(mapping);
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
@@ -2967,7 +2967,7 @@ pub(crate) fn let_go_idle() {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
-                made.take()
+                detached
             } else {
                 None
             }
@@ -3006,7 +3006,6 @@ pub(crate) fn let_go_idle() {
                 || fills(&r.desc)
                 || !r.host.placed.load(Relaxed)
                 || !crate::host::long_ago(used, 30_000, 60)
-                || crate::texture::committed(r.data().cast_const(), 1)
             {
                 continue;
             }
@@ -3018,6 +3017,7 @@ pub(crate) fn let_go_idle() {
                         && crate::host::references(&host.texture) == 1
                 });
                 if idle {
+                    let Some(_mapping) = sweep_mapping::of(r) else { continue };
                     r.host.used.store(0, Relaxed);
                     r.host.twin_tried.store(false, Relaxed);
                     made.take()
