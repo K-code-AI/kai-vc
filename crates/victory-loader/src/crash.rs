@@ -14,6 +14,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    NTSTATUS,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -71,14 +72,25 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    let _ = append_record(file, text);
+}
+
+fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // Formatting directly into the file can append fragments separately.
+    // Use one append, with no lock to acquire from an exception handler.
+    if file.write(record.as_bytes())? == record.len() {
+        Ok(())
+    } else {
+        // Retrying a short write could put another report between its pieces.
+        Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
     }
 }
 
@@ -484,8 +496,34 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
+        // SAFETY: as above.
+        #[cfg(feature = "diagnostics")]
+        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+            crate::stacks::dump_stacks();
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+#[cfg(feature = "diagnostics")]
+/// A write to address 0: how the title kills itself on purpose. Its GPU
+/// watchdog (the thread at image+0x2215a60) writes there 30 s after the
+/// frame loop stops.
+fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == 1
+        && record.ExceptionInformation[1] == 0
+}
+
+#[cfg(feature = "diagnostics")]
+/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other
+/// thread's stack, to name what the frame loop was stuck in.
+fn stacks_at_kill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+        && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -498,20 +536,38 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     unsafe { report("unhandled exception", info, true) };
 }
 
-/// The bytes at `at` as hex, as many as the longest x86 instruction (15),
-/// but none past the end of `at`'s page: the next page may not be mapped.
-/// For an instruction the CPU refused, they name it (`0f 01 fd` is
-/// `rdpru`), which the address alone does not.
-///
-/// # Safety
-/// `at`'s page is readable.
-unsafe fn instruction_bytes(at: usize) -> String {
+/// Read at most 15 bytes from the faulting page. The page can become
+/// unreadable before the exception report is written.
+fn instruction_bytes(at: usize) -> Option<String> {
     let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
-    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    hex.join(" ")
+    let mut bytes = [0; 15];
+    if !read_memory(at as u64, &mut bytes[..n]) {
+        return None;
+    }
+    let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+    Some(hex.join(" "))
+}
+
+/// `buf.len()` bytes of this process from `at`, through the kernel, which
+/// refuses a page that cannot be read instead of faulting: whether all of
+/// them were read.
+fn read_memory(at: u64, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a read into our own buffer of its length; the kernel checks
+    // the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) } != 0;
+    ok && read == buf.len()
+}
+
+/// Label any instruction bytes available for this exception.
+fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
+    match code {
+        EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION => Some("code"),
+        EXCEPTION_BREAKPOINT => Some("breakpoint"),
+        _ => None,
+    }
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -575,9 +631,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
-        format!(" (code {})", unsafe { instruction_bytes(at) })
+    } else if let Some(label) = faulting_instruction_label(code)
+        && let Some(bytes) = instruction_bytes(at)
+    {
+        format!(" ({label} {bytes})")
     } else {
         String::new()
     };
@@ -902,6 +959,49 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
+
+    #[test]
+    fn concurrent_crash_records_stay_together() {
+        const THREADS: usize = 8;
+        const RECORDS: usize = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic-crashes.txt");
+        let ready = std::sync::Barrier::new(THREADS);
+        let body = "x".repeat(8192);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (file, ready, body) = (&file, &ready, &body);
+                scope.spawn(move || {
+                    ready.wait();
+                    for record in 0..RECORDS {
+                        super::append_record(file, &format!("record {thread}:{record}\n{body}"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let log = std::fs::read_to_string(file).unwrap();
+        let mut lines = log.lines();
+        let mut seen = std::collections::BTreeSet::new();
+        let process = std::process::id().to_string();
+        while let Some(header) = lines.next() {
+            let (time, pid) = header
+                .strip_prefix("unix time ")
+                .and_then(|line| line.split_once(", process "))
+                .expect("each record starts with a complete header");
+            assert!(time.parse::<u64>().is_ok());
+            assert_eq!(pid, process);
+            assert!(seen.insert(lines.next().expect("record identifier")));
+            assert!(lines.next().is_some_and(|line| line == body));
+        }
+        for thread in 0..THREADS {
+            for record in 0..RECORDS {
+                assert!(seen.remove(format!("record {thread}:{record}").as_str()));
+            }
+        }
+        assert!(seen.is_empty());
+    }
 
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
     type Captured = (Vec<u64>, Vec<usize>);
@@ -1571,11 +1671,35 @@ mod tests {
             assert_ne!(VirtualProtect(guard, 0x1000, PAGE_NOACCESS, &mut old), 0);
             page.copy_from_nonoverlapping(code.as_ptr(), code.len());
             let whole = "0f 01 fd 48 89 c1 90 90 90 90 90 90 90 90 90";
-            assert_eq!(instruction_bytes(page as usize), whole);
+            assert_eq!(instruction_bytes(page as usize).as_deref(), Some(whole));
             // The page's last three bytes: rdpru, and nothing read after it.
             let end = page.add(0x1000 - 3);
             end.copy_from_nonoverlapping(code.as_ptr(), 3);
-            assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
+            assert_eq!(instruction_bytes(end as usize).as_deref(), Some("0f 01 fd"));
+            assert!(instruction_bytes(guard as usize).is_none());
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_breakpoint_is_reported_with_its_bytes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // A breakpoint shows the faulting bytes like an illegal instruction,
+        // under its own label; other codes carry no instruction bytes.
+        assert_eq!(faulting_instruction_label(EXCEPTION_BREAKPOINT), Some("breakpoint"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_ILLEGAL_INSTRUCTION), Some("code"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_PRIV_INSTRUCTION), Some("code"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_ACCESS_VIOLATION), None);
+        // A title's own `int3` (0xcc) reads back as the trap it executed.
+        // SAFETY: a fresh page of ours, read only within it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .cast::<u8>();
+            assert!(!page.is_null());
+            page.write_bytes(0xcc, 1);
+            assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

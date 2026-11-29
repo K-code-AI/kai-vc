@@ -10,8 +10,8 @@
 //! - **Refinement B (Lane-Private Addresses)**: every writing/RMW cluster resolves to exclusive
 //!   per-thread slots across all active group dimensions (`base + linear(tid) + off`) with
 //!   proper alignment and non-overlapping footprints across clusters.
-//!   On a 32-lane host the legacy write-only shortcut takes pure write-only regions without
-//!   that proof by default; `VICTORY_LDS_WRITE_ONLY_OK=0` requires Refinement A or B for them.
+//!   Pure write-only regions also require Refinement A or B by default; the legacy write-only
+//!   shortcut stays behind the opt-in 32-lane `VICTORY_LDS_WRITE_ONLY_OK=1` switch.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -182,40 +182,9 @@ pub(super) fn with_last_resort<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `VICTORY_LDS_LAST_RESORT=1`: a wave64 program the analysis refuses on a 32-lane host is tried
-/// again with the write-only shortcut ([`with_last_resort`]), the rule before #43: two writes in
-/// one lane-branch region are taken not to hit the same dword from both halves of the console
-/// wave. Off by default: in play the programs it brings back cost 150 ms of the card a frame and
-/// darkened the picture in blocks (2026-11-28), so they stay dropped. Refusals the shortcut does
-/// not cover (a barrier or an unhandled LDS instruction in such a region) drop it either way.
-pub(super) fn last_resort_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LAST_RESORT").is_some_and(|v| v == "1"))
-}
-
-/// Tests of the strict analysis: the write-only shortcut, on by default
-/// ([`lds_write_only_ok`]), off on this thread until the returned guard is dropped.
-#[cfg(test)]
-pub(super) fn strict_for_test() -> impl Drop {
-    struct Reset(Option<bool>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_LDS_WRITE_ONLY_OK.set(self.0);
-        }
-    }
-    Reset(TEST_LDS_WRITE_ONLY_OK.replace(Some(false)))
-}
-
-/// 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK`) that keeps the legacy
-/// write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
+/// Opt-in 32-lane host compatibility switch (`VICTORY_LDS_WRITE_ONLY_OK=1`) that restores the
+/// legacy write-only shortcut for `!all` regions with no plain `ds_read*` (including non-plain-read
 /// LDS atomics and shared-base write-only regions). Always disabled on non-32-lane hosts.
-///
-/// On by default (`=0`: the strict analysis alone). 075785e made it opt-in; without it 19
-/// wave64 compute programs of the game no longer translate on a 32-lane host and their
-/// dispatches are dropped: the tree culling passes (`InstanceCulling:CS_Tree_*`), water
-/// classification, the indirect lighting gathers and probe traces, full-resolution shadow
-/// rays and projected decal classification. They translated with the shortcut before
-/// 075785e.
 fn lds_write_only_ok() -> bool {
     if super::lower::host_max_wave() != 32 {
         return false;
@@ -227,7 +196,7 @@ fn lds_write_only_ok() -> bool {
     if let Some(enabled) = TEST_LDS_WRITE_ONLY_OK.get() {
         return enabled;
     }
-    std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none_or(|v| v != "0")
+    std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_some_and(|v| v == "1")
 }
 
 /// Computes per-block `(meet_before, meet_before_exit)` barrier placements for LDS regions in a
@@ -428,9 +397,8 @@ pub(super) fn analyze(
             }
         } else if writes[r] && !has_rmw[r] {
             // Pure write-only `!all` regions require positive proof (Refinement A with
-            // group-uniform stored data, or Refinement B lane-private slots), unless the
-            // legacy write-only shortcut takes them (on by default on a 32-lane host,
-            // `VICTORY_LDS_WRITE_ONLY_OK=0` turns it off).
+            // group-uniform stored data, or Refinement B lane-private slots) by default;
+            // the legacy write-only shortcut stays strictly behind `VICTORY_LDS_WRITE_ONLY_OK=1`.
             let disjoint_ok = !region_has_cycle[r] && region_disjoint_ranges(&region_accesses[r]);
             let safe = disjoint_ok || region_lane_private(&region_accesses[r], cs.threads);
             if !safe {
@@ -2517,7 +2485,6 @@ mod tests {
 
     #[test]
     fn atomics_are_rmw_and_require_lane_privacy() {
-        let _strict = super::strict_for_test();
         // Returning atomic at shared address 0 -> self-RMW conflict -> MUST refuse.
         let mut shared_rtn = vec![v_mov_k(2, 0), v_mov_k(3, 1)];
         shared_rtn.extend(ds_add_rtn_u32(4, 2, 3, 0));
@@ -2631,7 +2598,6 @@ mod tests {
 
     #[test]
     fn waw_and_byte_access_and_u24_checks() {
-        let _strict = super::strict_for_test();
         // Sub-dword ds_write_b8 + ds_read_u8 per thread with stride 1 -> ACCEPTED.
         let mut b8_priv = vec![v_mov_k(3, 7)];
         b8_priv.extend(ds_write_b8(0, 3, 0));
@@ -2676,7 +2642,6 @@ mod tests {
 
     #[test]
     fn multi_cluster_mixed_width_loop_phi_and_unknown_ds_refused() {
-        let _strict = super::strict_for_test();
         // Two disjoint lane-private clusters (0 + tid*4 and 512 + tid*4) -> ACCEPTED (32).
         let mut disjoint_clusters = vec![v_lshlrev_k(2, 2, 0), v_mov_k(3, 5)];
         disjoint_clusters.extend(v_add_nc_lit(4, 512, 2));
