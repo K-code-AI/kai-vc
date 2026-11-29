@@ -280,6 +280,60 @@ pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
 /// (`std::process::Command` always hands its child this process's standard handles: the restarted
 /// launcher then wrote into the old launcher's pipe and log, not its own window, and kept the old
 /// launcher waiting on that pipe.)
+/// Wine and Proton have no PowerShell: `powershell.exe` there is a stub that
+/// answers and does nothing, so a restart through it ended the run and the
+/// player never saw the title again - the warm-up restart logged its command
+/// and the process was simply gone (GE-Proton 11-15, 2026-11-29). `cmd.exe` is
+/// a real builtin under Wine, so the wait and the start go through it there.
+fn under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // SAFETY: plain lookups in ntdll, which is always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    });
+    *WINE
+}
+
+/// The launcher's arguments are quoted the way PowerShell's call operator wants
+/// them; `cmd.exe` wants double quotes, so they are taken apart and handed back
+/// with the quoting that shell reads. `''` inside a quoted word is PowerShell's
+/// own escaped quote.
+fn requote_for_cmd(args: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !quoted => quoted = true,
+            '\'' => {
+                if chars.next_if_eq(&'\'').is_some() {
+                    word.push('\'');
+                } else {
+                    quoted = false;
+                }
+            }
+            c if !quoted && c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+        .iter()
+        .map(|w| if w.contains(' ') { format!("\"{w}\"") } else { w.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn new_console(command_line: &str) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
@@ -804,11 +858,25 @@ impl Menu {
         // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
         // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
         // its window until Enter.
-        let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
-            if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
-        );
-        match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
+        // Under Wine the same three seconds and the same start, asked of the
+        // shell that is actually there; the preload flag rides on `set` so it
+        // reaches the child without touching this process's environment.
+        let (command, line) = if under_wine() {
+            let set = if preload { "set VICTORY_PRELOAD=1&& " } else { "" };
+            let args = requote_for_cmd(&args);
+            (
+                format!("timeout /t 3; start \"\" '{play}' {args}"),
+                format!("cmd.exe /c \"{set}timeout /t 3 /nobreak >nul 2>&1 & start \"\" \"{play}\" {args}\""),
+            )
+        } else {
+            let command = format!(
+                "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+                if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
+            );
+            let line = format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""));
+            (command, line)
+        };
+        match new_console(&line) {
             Ok(()) => {
                 tracing::info!(command, preload, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
