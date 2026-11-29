@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# After a run: what each of the four blockers says, on one screen.
+#
+#   scripts/kai-verdict.sh              newest run log
+#   scripts/kai-verdict.sh <log>        a particular one
+#
+# Nothing is started and no card is touched; this reads the log the run left and
+# the dump folder beside it.
+set -euo pipefail
+
+LOGS=${LOGS:-/Data/Scarlet/prefix/drive_c/users/kaida/AppData/Local/victory/logs}
+DATA=${DATA:-/Data/Scarlet/prefix/drive_c/users/kaida/AppData/Local/victory/data}
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+log=${1:-$(ls -t "$LOGS"/*.log 2>/dev/null | head -1)}
+[ -n "$log" ] && [ -f "$log" ] || { echo "no run log in $LOGS"; exit 1; }
+
+# Read once, colour out. Greps then work on a file, so none of them can die of a
+# broken pipe when a `head` takes its line and leaves - with pipefail on, that
+# would end the script halfway through its own report.
+tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.fps"' EXIT
+sed 's/\x1b\[[0-9;]*m//g' "$log" > "$tmp"
+
+ts=$(grep -m1 -aoE '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' "$tmp" || true)
+echo "run: $(basename "$log")"
+echo "     started ${ts:-?} UTC   last line $(tail -1 "$tmp" | cut -c1-19)   $(wc -l < "$tmp") lines"
+
+# --- what was running -------------------------------------------------------
+if grep -qa 'restarting command="cmd.exe' "$tmp"; then
+  echo "  restart  : cmd.exe - the Wine path. The PowerShell stub is not in play."
+elif grep -qa 'restarting command="Start-Sleep' "$tmp"; then
+  echo "  restart  : PowerShell. That build predates the fix; it cannot relaunch"
+  echo "             under Wine, so a warm-up run simply ends."
+else
+  echo "  restart  : no restart asked for (no warm-up restart happened this run)"
+fi
+
+# --- shader refusals --------------------------------------------------------
+n=$(grep -ac "does not translate" "$tmp" || true)
+if [ "${n:-0}" -eq 0 ]; then
+  echo "  shaders  : no refusals. Every program this run asked for translated."
+else
+  echo "  shaders  : $n refusal(s):"
+  grep -a "does not translate" "$tmp" |
+    sed -E 's/.*(hash=[0-9a-f]{16}).*(error=.*)/\1  \2/' | cut -c1-116 | sort -u |
+    sed 's/^/             /'
+fi
+
+# --- Streamline's dynamic MFG ----------------------------------------------
+m=$(grep -ac "setDynamicMFGParams" "$tmp" || true)
+if [ "${m:-0}" -eq 0 ]; then
+  echo "  frame gen: no setDynamicMFGParams lines at all."
+elif grep -qa "repeats are counted" "$tmp"; then
+  echo "  frame gen: $m lines, counted by this build (one told, every 500th with"
+  echo "             its count). Still refused underneath; noisy no longer."
+else
+  echo "  frame gen: $m identical refusals - an older build. A current one tells the"
+  echo "             first and counts the rest (VICTORY_MFG_QUIET=0 for every one)."
+fi
+
+# --- crash ------------------------------------------------------------------
+start=$(date -d "${ts} UTC" +%s 2>/dev/null || echo 0)
+newest=$(ls -t "$DATA"/*/temp/*.dmp 2>/dev/null | head -1 || true)
+if [ -n "$newest" ] && [ "$(stat -c %Y "$newest")" -ge "$((start - 5))" ]; then
+  echo "  crash    : a dump from this run - $(basename "$newest") $(date -r "$newest" +%H:%M)"
+  bash "$HERE/kai-crash.sh" "$newest" 2>/dev/null | sed -n '3,12p' | sed 's/^/             /'
+else
+  echo "  crash    : no dump from this run."
+fi
+
+# --- the frame story --------------------------------------------------------
+grep -aoE '[0-9]+\.[0-9]+ fps' "$tmp" | awk '{print $1}' | sort -n > "$tmp.fps" || true
+if [ -s "$tmp.fps" ]; then
+  n=$(wc -l < "$tmp.fps"); lo=$(head -1 "$tmp.fps"); hi=$(tail -1 "$tmp.fps")
+  med=$(sed -n "$(( (n + 1) / 2 ))p" "$tmp.fps")
+  under=$(awk '$1 < 25' "$tmp.fps" | wc -l)
+  echo "  frames   : $n samples - min $lo, median $med, max $hi fps; $under under 25"
+  grep -aoE 'textures [0-9.]+ ms [0-9.]+ MB' "$tmp" | sort -t' ' -k5 -rn | head -1 |
+    sed 's/^/             biggest texture upload in one frame line: /'
+else
+  echo "  frames   : no frame-rate line - the run did not reach presenting"
+fi
+
+echo "  the file : $log"
