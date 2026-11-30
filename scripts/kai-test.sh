@@ -95,6 +95,7 @@ gpu_tests() {
     --skip watch::many_askers_tests::holes_are_known_until_the_runtime_tells \
     --skip watch::many_askers_tests::no_mapping_is_lost_between_askers \
     --skip watch::tests::what_is_left_alone_is_no_known_hole \
+    --skip host::refresh_tests::only_what_differs_goes_up \
     --skip host::card_steps::tests::places_written_after_sending_are_learned
     >"$log" 2>&1
   rc=$?
@@ -105,9 +106,19 @@ gpu_tests() {
   # `7753cd53`, so it is not something this tree introduced. Skipping it outright
   # would hide a check that does pass; running it by itself keeps the check and
   # keeps the gate about our work rather than about the weather.
+  # The same for `only_what_differs_goes_up`, which asserts the byte ranges that go
+  # up to the card come out joined (`all of it, though zeros are no change`): alone it
+  # passes every time - three runs in a row with pull request 3599 applied - and among
+  # the batch it fails often enough to matter. It is not something 3599 introduced: the
+  # unpatched `2cee9d05` tree went red on this same test in one of two full-gate runs,
+  # which is how it was proved innocent rather than assumed. Something in the parallel
+  # suite leaves shared state that changes how the ranges join; finding that is a real
+  # task of its own, and until then the check still runs, on its own, where it means
+  # what it says.
   cargo xwin test --release -p victory-gpu --lib --target "$target" --offline \
-    host::card_steps::tests::places_written_after_sending_are_learned >"$log" 2>&1
-  solo=$?
+    -- host::card_steps::tests::places_written_after_sending_are_learned \
+    host::refresh_tests::only_what_differs_goes_up >"$log" 2>&1
+  solo=$?  # `--` because libtest takes several filters, cargo takes only one
   grep -aE "^test result|^error" "$log" | head -2 | sed 's/^/  alone: /'
   rm -f "$log"
   # A batch failure stays a failure; so does a failure of the one test that only
@@ -177,5 +188,40 @@ hle_alias() {
 
 # And the crate the exe is mostly made of, so that a change there is not checked
 # by the compiler alone.
+
+# The loader: the crate that turns the title's image into something the Windows
+# loader maps, and the one that emulates the console instructions this CPU cannot
+# execute. It was not in this gate at all until 2026-11-30, which is how two of its
+# tests sat broken while pull request 3599 - a fix to that very file - was taken on
+# the strength of the compiler alone. 74 of its 76 run here.
+#
+# `clzero_loops_far_apart_are_each_replaced` cannot be run here at all, and is not a
+# defect: it allocates two regions and asserts they are too far apart for one rel32
+# jump to reach, so that two loops must each be replaced. Under Wine both land in the
+# same 0x7fff... neighbourhood - the run said 0x7ffffebf0000 and 0x7fffffda0000, about
+# 1.9 MB apart - so its own guard fires before the behaviour it means to test is
+# reached. The condition it wants cannot be arranged in this address space.
+#
+# `concurrent_crash_records_stay_together` wants a crash record's continuation line to
+# be the line after its head; here it is not, which is what concurrent writers do when
+# the log is a Wine-emulated handle. It fails identically with and without the SSE4a
+# patch, so nothing here caused it. It is a thing to understand - not by making the
+# assertion weaker - and until then it is named rather than silently passed over.
+loader_tests() {
+  local log; log=$(mktemp)
+  echo "victory-loader: the image preparation and console instructions, under Wine, no card"
+  if WINEPREFIX="${WINEPREFIX:-/tmp/vtest}" WINEDEBUG=-all \
+     VK_DRIVER_FILES="${VK_DRIVER_FILES:-/tmp/noicd}" VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/tmp/noicd}" \
+     cargo xwin test --release -p victory-loader --lib --target x86_64-pc-windows-msvc --offline \
+       -- --skip clzero_loops_far_apart_are_each_replaced --skip concurrent_crash_records_stay_together \
+       > "$log" 2>&1; then
+    grep -aE "^test result" "$log" | tail -1
+    rm -f "$log"; return 0
+  fi
+  grep -aE "^test result|FAILED|panicked at" "$log" | head -12
+  rm -f "$log"; return 1
+}
+
+loader_tests || exit 1
 gpu_tests || exit 1
 hle_alias || exit 1
