@@ -1,0 +1,11 @@
+[package]
+name = "gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The card side of the pool: our own addresses, imported, used as textures with no upload."
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
+pool = { path = "../pool" }
+libc.workspace = true

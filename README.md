@@ -93,6 +93,9 @@ the title's memory rather than in theory (`docs/uma.md` holds all of it, with th
 2. **A host design that does not reproduce `preparing`.** It is 62 ms of our own code against 22.6
    ms on the card, and it is the other half of the 30 fps problem; the batch lesson above applies
    to it most of all.
-3. **The layer's skeleton** in Rust around the pool, with frame attribution (preparing / copies /
-   copying back / on card) in the ordinary log from the first commit that renders.
+3. **The layer's skeleton.** `crates/pool` is the pool and the residency rule, tested; `crates/gpu`
+   binds it to the card and the test proves it - *"RTX 5070: 4096 words, 0 wrong, memory type #3"* -
+   the card reading bytes the CPU wrote, with no upload between. Next is what sits above them: the
+   host that answers the title's calls, with frame attribution (preparing / copies / copying back /
+   on card) in the ordinary log from the first commit that renders.
 4. **One scene at steady 30 fps, screenshots compared** against the reference build.
