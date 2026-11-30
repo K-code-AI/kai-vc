@@ -617,6 +617,12 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Why the draws the frame line counts as left out were left out, most asked
+/// for first - see [`make::left_out_reasons`].
+pub(crate) fn left_out_reasons() -> String {
+    make::left_out_reasons()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

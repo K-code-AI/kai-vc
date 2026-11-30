@@ -14474,6 +14474,14 @@ impl Meter {
             // pipeline to be made, which rules out the pipeline workers and
             // leaves a translation gap or a library policy - and the two are
             // fixed in different places, so the names go next to the number.
+            // And of the drops, how many were asked of a pipeline left out on
+            // purpose, under which reason: the frame line's own count of deliberate
+            // skips and the count of drops have never agreed, and the gap between
+            // them is either a fifth of the picture or nothing at all.
+            let left_out_by = crate::pipeline::left_out_reasons();
+            if !left_out_by.is_empty() {
+                tracing::info!("the drops left out on purpose, by reason: {left_out_by}");
+            }
             let dropped_by = crate::draw::drop_ids();
             if !dropped_by.is_empty() {
                 tracing::info!("the drops' own pipelines, since the start: {dropped_by}");

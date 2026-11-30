@@ -594,6 +594,50 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 /// Draws and dispatches (direct and indirect) asked of a pipeline left out on
 /// purpose ([`left_out`]), since the last [`take_left_out`].
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// Why the pipelines the frame line counts as left out were left out, most
+/// asked-for first, since the start.
+///
+/// The count was already there and was not enough. On 2026-11-29 a thousand
+/// draws a frame were not run and the frame line's own tally of deliberate
+/// skips came out well under that, so the two numbers argued and nothing said
+/// which skips they were. They are few and named at compile time - the ray
+/// tracing resolve without the structure builder, a shader named in
+/// `VICTORY_LEAVE_OUT`, the water's tiled light on 32-lane waves - and one of
+/// them is roughly a thousand programs, which is the difference between a run
+/// losing a fifth of its picture and a run skipping work that shades nothing.
+/// A lock here is taken once per refused draw, on a path that is dropping a
+/// frame anyway; poisoned, the counts are recovered rather than lost.
+static LEFT_OUT_REASONS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// Files one refusal under its reason. Eight reasons is plenty; the list is
+/// what the code can name, not what the title can ask.
+fn note_reason(why: &'static str) {
+    let mut reasons = LEFT_OUT_REASONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = reasons.iter_mut().find(|(seen, _)| *seen == why) {
+        entry.1 += 1;
+    } else if reasons.len() < 8 {
+        reasons.push((why, 1));
+    }
+}
+
+/// [`LEFT_OUT_REASONS`], most first, for the log: the reason and how many draws
+/// asked for what it left out.
+pub(crate) fn left_out_reasons() -> String {
+    let mut reasons = LEFT_OUT_REASONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    reasons.sort_by_key(|(_, asked)| std::cmp::Reverse(*asked));
+    reasons
+        .iter()
+        .map(|(why, asked)| format!("{asked} {why}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+
 
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
@@ -608,8 +652,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if let Some(why) = p.left_out {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        note_reason(why);
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
