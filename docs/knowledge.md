@@ -47,11 +47,25 @@ Two conclusions that survive any rewrite:
 - **The card has about 11.2 GB free while the game runs** (`card 11196 MB free of 12227`).
   The gap is therefore ~0.5 GB. Measurements taken while the agent's own process is awake see about
   1.6 GB free and are void.
+- **Unified memory on this title has been done, on AMD, and it is fast.** VIctory-xmem (lobomfz,
+  Mesa 26.3.1 patch `radv_um.h`) wraps the title's memory in **GTT-domain BOs** so the GPU's page
+  tables point at system RAM, exports them by dma-buf, and skips per-boundary L2 writebacks behind
+  `RADV_LAZY_L2_WRITEBACK`, with `RADV_VUM_AUDIT` to check that nothing stale was read. Reported
+  **about 44 fps at 1080p, Series X profile, ray tracing off, as rendered** - no frame generation -
+  on a Ryzen 9 5950X with an RX 9070 XT and 32 GB. Faster card than ours and a different profile, so
+  it is not a forecast for this machine; it is evidence that the architecture, not the idea, is what
+  was missing. Its AMD successor fork documents the residue: flickering, black distant buildings,
+  missing sign parts.
 - **D3D12 requires a texture a shader samples to live in a DEFAULT (VRAM) heap.** Everything
   CPU-visible we could make in the reference line was a *buffer* (`D3D12_HEAP_TYPE_CUSTOM`,
   `WRITE_COMBINE`/`WRITE_BACK`, `MEMORY_POOL_L0`). **Therefore the 128 GB of RAM cannot be
-  spent on texture capacity through D3D12 at all.** This is why VKtory wrote their own
-  backend, and it is the single most important constraint on the design.
+  spent on texture capacity through D3D12 at all.** This is why VKtory wrote their own backend,
+  and it is the constraint that decides where unified memory has to be implemented.
+- **That rule is escaped below the API, not at it.** VIctory-xmem's vkd3d patch is 15 lines and
+  touches none of this — only descriptor-heap sizing, which no longer risks a spill once system
+  RAM *is* the memory. The DEFAULT heap stays; the driver backs it with GTT. On NVIDIA the driver
+  is closed, so the equivalent has to be per allocation: `VK_EXT_external_memory_host`, proven
+  here to sample correctly, instead of a global page-table change.
 - Host memory is not free either: the reference line's shared-memory budget read
   **96,454 MB**, and its residency rule already keeps host copies of textures for 10 minutes
   when RAM is plentiful, dropping to 5 s below a quarter of RAM and 1 s below 8 GiB.
