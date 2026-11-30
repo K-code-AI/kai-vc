@@ -299,6 +299,55 @@ in VRAM and cannot absorb across the host bridge. Huge pages still matter, but f
 fault measurements gave: 512x fewer faults to watch, 4 microseconds apiece instead of a storm. The
 sampling cliff is answered by tiering on access pattern, and by nothing else.
 
+## The watch: who tells us a page was written, and what it costs
+
+Two mechanisms, both implemented in `crates/watch`, both measured on this kernel with the privilege
+(`vm.unprivileged_userfaultfd` is `0`, so creating the descriptor needs `CAP_SYS_PTRACE` - take the
+capability rather than relaxing the sysctl for the whole box; unprivileged, the crate says `Operation
+not permitted` at startup instead of discovering it mid-frame).
+
+| what | cost | measured |
+|---|---|---|
+| a watched write, blocking monitor thread | **20,461 ns** | 256 pages over 512 MB |
+| a watched write, `WP_ASYNC` (kernel resolves it) | **7,285 ns** | 64 pages over 256 MB |
+| ask the kernel whether one 2 MB page is still protected | **308 ns** | per page, `read_at` on pagemap |
+| scan a whole 10 GB pool that way | **1.6 ms a frame** | extrapolated - don't |
+
+The blocking watch (`watch::Watch`) hands back the addresses of the pages written, coalesced into
+runs, through one monitor thread; the writer pays a wake-up to be released, which is why it costs
+three times what a spinning C probe suggested. The scan (`watch::scan::Scan`) arms with
+`WP_ASYNC | WP_UNPOPULATED` and answers `dirty(range)` for whatever range a frame touched: a page
+that was write-protected and no longer is has been written, and re-arming returns the count to zero,
+which is what makes it a frame boundary rather than a running total.
+
+**Scanning a page is sixty-odd times cheaper than taking one fault on it.** So: scan the ranges a
+frame touches - a 64 MB texture is 32 pages, about 10 microseconds to ask - and keep the blocking
+watch for things written rarely, where an event stream is worth more than a poll. `take(range)`
+reports and re-arms in one call so a boundary cannot be half-done.
+
+`WP_UNPOPULATED` is the feature that makes this usable at all over a real pool: the blocking
+`Watch::new` populates the range before arming, which over 10 GB is 10 GB of RAM spent before
+anything has been written.
+
+Two traps, both paid for, both now checked at construction:
+
+- **The feature bits are not the obvious ones.** `WP_ASYNC` is `1 << 15` and `WP_UNPOPULATED` is
+  `1 << 13`. Asking for `1 << 5` and `1 << 4` requests `MISSING_SHMEM` and `MISSING_HUGETLBFS`
+  instead, the kernel grants them without comment, and the write-protect stays blocking - which
+  presented as the pool deadlocking its first writer. The header defines these in an *enum*, so
+  grepping for `#define` finds nothing; the values must be compiled out of the header
+  (`spike/uffd-async.c`, `spike/uffd-nums.c`).
+- **The feature mask proves nothing.** `UFFDIO_API` replies with the set the kernel *offers*
+  (`0x1ffff`) whatever was asked, so "was `WP_ASYNC` granted?" cannot be answered from it. Only
+  behaviour answers, so `Scan::new` writes a byte on a thread with a 200 ms deadline: if the writer
+  comes back it is asynchronous; if not, the page is released and the constructor says to use the
+  blocking watch. Getting this wrong is a clear error at startup, not a deadlocked renderer.
+
+The same reasoning applies to pagemap itself: bit 57 is filled in only for a reader the kernel
+trusts, so an unprivileged process would see every page as unprotected and every answer would be
+fiction. `Scan::new` therefore arms a page it has made present and refuses to exist unless that page
+reads back protected.
+
 ## What UMA buys, stated honestly
 
 The reference run: **copies out 33.2 ms + copying back 18.4 ms = 51.6 ms**, against
