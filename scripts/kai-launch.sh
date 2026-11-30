@@ -75,14 +75,22 @@ ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
 #   GUARD_REST=50000               a protection change costs far more under Wine
 #       (Wine's lock, every core's TLB): blocks made read-only 861 -> 461 and
 #       faults 478 -> 364 with the rest at 50 ms instead of 3.
-#   WC_NO_BACK_MIN_KB=1024         what shaders write into big write-combined
+#   WC_NO_BACK=1 with MIN_KB=1024  what shaders write into big write-combined
 #       memory the title's CPU never reads stays on the card: copying back
-#       27 -> 11 ms a frame, preparing 79 -> 67.
+#       27 -> 11 ms a frame, preparing 79 -> 67. The switch is off unless it is
+#       literally `1` (shadow.rs wc_no_back), so setting only the minimum - as
+#       the first version of this file did - changes nothing at all. The minimum
+#       is what keeps it safe: with every copy left on the card, a 4070 SUPER's
+#       cutscenes went near black because small results the title reads back,
+#       such as exposure, came back stale (upstream's run xd-wcnoback, and the
+#       comment on wc_no_back_min), while most of the saving is in a few ranges
+#       of hundreds of MB.
 SET_DEFAULTS=(
   VICTORY_CARD_ROOM_FOR_TARGETS_MB=768
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
   VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
-  VICTORY_GUARD_REST=50000 VICTORY_WC_NO_BACK_MIN_KB=1024
+  VICTORY_GUARD_REST=50000
+  VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
 )
 # Their whole set, for `--fox`: the rest of what they run, including the ones
 # that change the picture (AMBIENT, HAIR) and the renderer-port work, which is
