@@ -238,6 +238,16 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   else
     echo "  library  : no refused save in this run"
   fi
+  # Compiles the memory guard put off, against pipelines failed for the run. On
+  # this machine the guard is a routine presence - the run of 2026-11-29 has 26 of
+  # them, most with the reason "under the first floor" - and until pull request
+  # 2743 a deferral that came out of pipeline creation was recorded as a refusal
+  # for the rest of the run, which told the F2 explainer the title's shaders could
+  # not be converted. Read them together: deferrals alone are the guard doing its
+  # job; refusals climbing with them is the failure that pull request was about.
+  _def=$(grep -ac "is put off\|put off after waiting" "$tmp" || true)
+  _ref=$(grep -aoP "\K[0-9]+(?= host pipelines failed)" "$tmp" | tail -1 || true)
+  echo "  defers   : ${_def:-0} compile(s) put off by the memory guard, ${_ref:-0} pipeline(s) failed for the run"
   # Which of the two ways of asking "has anything changed here" was in effect.
   # They are alternatives, not additions - the batched read takes precedence - so
   # two runs compared across them are not comparable, and neither name is in the
