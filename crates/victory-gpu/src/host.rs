@@ -1020,8 +1020,18 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
-    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+/// Landing: microseconds since the last frame line, bytes given back, and -
+/// of those microseconds - the ones spent inside `WaitForSingleObject` for the
+/// fetch, which is the card finishing its writes before our copy can start.
+/// The last is what tells a frame that copies slowly from one whose thread
+/// waits: 17.8 ms a frame of copying back (the hour run of 2026-11-29,
+/// 166bcabc) is a different job when 14 of it is the card and a different one
+/// when 1 of it is, and the release log used to say only the total.
+static COPY_BACK: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
 
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
@@ -7817,11 +7827,17 @@ impl Host {
             None => line().target,
         };
         let wait_for_fetch = || {
-            let waiting = fetch_fence_time.is_some().then(Instant::now);
+            // Timed always, not only when something else is traced: two
+            // Instant::now per fetch is nothing against the wait between them,
+            // and the frame line is the place that decides whether the copying
+            // back is slow because of the card or because of us.
+            let waiting = Instant::now();
             // SAFETY: this thread owns the event and armed it for this fetch.
             unsafe { WaitForSingleObject(event, INFINITE) };
-            if let (Some(waiting), Some(elapsed)) = (waiting, fetch_fence_time) {
-                *elapsed = waiting.elapsed();
+            let took = waiting.elapsed();
+            COPY_BACK[2].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+            if let Some(elapsed) = fetch_fence_time {
+                *elapsed = took;
             }
         };
         // SAFETY: the list's last run was waited for by this thread; live
@@ -13954,6 +13970,12 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        let back_wait_ms = COPY_BACK[2].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        let back = if back_wait_ms > 0.05 {
+            format!("{back_ms:.1} copying back {back_mb:.1} MB, {back_wait_ms:.1} of it waiting for the card")
+        } else {
+            format!("{back_ms:.1} copying back {back_mb:.1} MB")
+        };
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
@@ -14362,7 +14384,7 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                 GPU; {back}), {draws:.0} draws/frame, \
                  dropped {dropped:.0} draws or dispatches ({making} being made) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
