@@ -130,6 +130,13 @@ card_note() {
   fi
   local want=$((free - 512)); [ "$want" -lt 2048 ] && want=2048
   CARD_BUDGET=$want
+  # Blocks of 16 MiB rather than 64 while the card is tight: a block goes back
+  # only when nothing of it is in use, so on a card that is full the pieces that
+  # are left over hold whole 64 MiB blocks hostage. cool_fox measured a third of
+  # the blocks standing free in pieces (0.95-1.32 of 3.1-3.4 GB) with 64 MiB
+  # blocks, and the cell's frame 93 and 101 ms with 16 MiB instead of 111 and
+  # 280. It costs more committed resources, which is why it is not the default.
+  CARD_BLOCK=16
   say "card       : only ${free} MB free of ${total} (something else holds ${used} MB)."
   say "             planning with ${want} MB (VICTORY_VRAM_BUDGET_MB) instead of the whole card."
   say "             The last run wanted 8,954 MB: if a program is holding the card, close it,"
@@ -379,10 +386,11 @@ fi
 
 # The switches, added last so they are the last word - and a name the caller set
 # with their own `--set` is left to the caller, whoever that is.
-CARD_FREE=""; CARD_BUDGET=""
+CARD_FREE=""; CARD_BUDGET=""; CARD_BLOCK=""
 card_note
 fox=("${SET_DEFAULTS[@]}")
 [ -n "$CARD_BUDGET" ] && fox+=("VICTORY_VRAM_BUDGET_MB=$CARD_BUDGET")
+[ -n "$CARD_BLOCK" ] && fox+=("VICTORY_TEXTURE_BLOCK_MB=$CARD_BLOCK")
 [ -n "${FOX:-}" ] && fox+=("${SET_FOX[@]}")
 for pair in "${fox[@]}"; do
   name=${pair%%=*}; taken=0
