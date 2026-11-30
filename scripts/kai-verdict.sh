@@ -198,6 +198,15 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   # MB said otherwise.
   _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
     | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  # Which of the two ways of asking "has anything changed here" was in effect.
+  # They are alternatives, not additions - the batched read takes precedence - so
+  # two runs compared across them are not comparable, and neither name is in the
+  # header unless someone set it: builds from b00d42d2 answer from one snapshot
+  # with nothing named, and `VICTORY_LOCKFREE_NEW=0` is the per-range way back.
+  _ln=$(grep -aoE "VICTORY_LOCKFREE_NEW=[^ ]*" "$tmp" | head -1 || true)
+  _nb=$(grep -aoE "VICTORY_NEW_BATCH=[^ ]*" "$tmp" | head -1 || true)
+  echo "  asked    : nothing-new ${_ln:-not named (builds from b00d42d2 answer from one snapshot; =0 asks the journal per range)}"
+  echo "             ${_nb:-VICTORY_NEW_BATCH not set: the journal is not read once for a whole flush}"
   echo "  card     : ${_mem}"
   echo "  steps    : ${_steps}; ${_refr}"
   echo "             ${_sift}"
