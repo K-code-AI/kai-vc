@@ -1,0 +1,6 @@
+[package]
+name = "pe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Load the title's image well enough to know what we owe it."

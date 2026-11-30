@@ -58,7 +58,7 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## What exists
 
-Six crates, each tested, each with its measurements in `docs/uma.md`:
+Seven crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -67,6 +67,7 @@ Six crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/watch` | who says a page was written: `scan::Scan` (asynchronous, answered by pagemap, ~300 ns a page) and `Watch` (blocking, event queue, ~20 µs a write); both refuse to start on a machine where they would report wrongly |
 | `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
 | `crates/submit` | submission bookkeeping that costs what changed: writes name themselves, flushes read the list, guard spans merge — measured 0.002–0.003 ms a frame against 0.020 ms for the bare walk the reference shape paid |
+| `crates/pe` | the title's image read without running it: headers, sections, imports, TLS — **68 DLLs and 587 functions, of which 7 modules and 37 functions are ours to write**, `xmem.dll`'s twelve being the whole unified-memory surface |
 | `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |
 
 The architecture question is answered: **we can own the memory, the card samples our RAM correctly,
@@ -75,10 +76,13 @@ What is not answered is the title itself — see `docs/uma.md` for the open list
 
 ## Next
 
-1. **Answering the title's calls.** `crates/host` is the frame and its accounting; what is missing
-   is the surface the title actually calls. The rule it must obey is now measured rather than
-   assumed: `preparing`'s 62 ms is per-step work at ~132 ns a step, so a step that changes nothing
-   must not reach any code at all — which is what `crates/submit` is for.
+1. **`xmem.dll`, twelve functions.** It is the first thing with a caller: the title imports XMemAlloc,
+   XMemFree, XMemVirtualAlloc, XMemAllocatePhysicalPages, XMemMapPhysicalPages and its scatter
+   variant, XMemTransferMemory, XMemFreeDefault and friends, XMemGetWorkingSetStatistics,
+   XMemIsToolsMemAvailable. That is our pool, our physical backing, our copy into card memory and
+   the budget the title polls, each already modelled in a crate and none of them reachable until the
+   DLL exists. It is also testable before any of the rest works, against the pool, with no title
+   running. `docs/knowledge.md` carries the list and what each call maps to.
 2. **Frame attribution in the ordinary log** from the first commit that renders: prepare, boundary
    traffic, moves decided, time on the card. A frame that cannot explain itself gets guessed at later.
 3. **Measure huge-page backing with the agent off.** The re-arm curve says 25 ns a page while a range

@@ -4,6 +4,55 @@ Facts, each with how it was learned, current as of the commit that touches it la
 is another project's it is named; where it is ours it says which log or which tool. Design direction
 is not here — that is `docs/uma.md`, and the reasoning behind any of it is in the git log.
 
+## What the title asks a loader for, read out of its image
+
+`cargo run -p pe --example imports` parses `game_scarlett_master.exe` without running it. The
+numbers below came from that and are the plan's floor, not an estimate.
+
+- **68 DLLs, 587 functions** asked for in total. Who provides them splits unevenly: **14 modules
+  (263 functions) are already there** - the title ships MSVCP140, libHttpClient.GDK, Bink2Scarlett,
+  XboxBvhBuilder, the FidelityFX loader, and Wine has the rest of the CRT and sockets; **47 modules
+  (287 functions) are API sets**, resolved by ntdll from a table rather than by a file, so their
+  absence from `system32` means nothing; **7 modules, 37 functions, are ours to write from nothing.**
+- **The unified memory API is 12 functions, and it is the whole subject of this project**:
+  `xmem.dll` → XMemAlloc, XMemAllocDefault, XMemAllocatePhysicalPages, XMemFree, XMemFreeDefault,
+  XMemFreePhysicalPages, XMemGetWorkingSetStatistics, XMemIsToolsMemAvailable, XMemMapPhysicalPages,
+  XMemMapPhysicalPagesScatter, XMemTransferMemory, XMemVirtualAlloc. That is the pool (`Alloc`,
+  `Free`, `VirtualAlloc`), the physical backing (`AllocatePhysicalPages`, `MapPhysicalPages`, and a
+  *scatter* variant, which is the 2.4×-versus-16× locality question made concrete), the copy into
+  card memory (`TransferMemory`), and a budget the title polls (`GetWorkingSetStatistics`,
+  `IsToolsMemAvailable`). Our crates already model each of those; none of them has a caller until
+  this DLL exists. Both inspirations named "xmem" implement these.
+- **The graphics entry point is three functions**: `d3d12_xs.dll` → D3D12XboxCreateDevice,
+  D3D12SerializeVersionedRootSignature, D3D12ConfigureVirtualMemoryX. Everything else in D3D12
+  arrives through COM vtables off the device, which is why a count of import-table entries
+  understates the job and a count of interfaces overstates what is called. Note the third one: the
+  title configures virtual memory through D3D12 as well as through xmem.
+- **The audio stack is 19 functions across three modules** we would otherwise not have guessed at:
+  `AcpHal.dll` (ApuCreateHeap, ApuAlloc, ApuMapApuAddress, ApuMapVirtualAddress, AcpHalCreate,
+  shape contexts), `chad.dll` (XDspSubmitCommand and four more), `xapu.dll` (XApuEnqueueCommand and
+  four more). Address mapping appears here too: the audio heap is addressed the same unified way.
+- **`xg_xs.dll` asks for two texture functions**, `XGCreateTextureComputer` and
+  `XGSuggestSwizzleMode`. Swizzle choice is ours to answer and it bears directly on whether the
+  card can sample pool memory directly.
+- **`XCRDAPI.dll` asks for one**, `DStorageGetFactory` - DirectStorage, so the title streams assets
+  through it and our working set arrives by that path too.
+- **Seven of the API sets are Xbox-only** and Wine cannot be assumed to have them:
+  `ext-ms-win-rtcore-ntuser-window-ansi` (3), `-message-ansi` (2), `-message` (1), `-window` (1),
+  `api-ms-win-core-processtopology` (2) and two `psm-appnotify` sets (2 each). The `rtcore-ntuser`
+  sets mean the title calls the kernel's windowing directly rather than through `user32.dll`,
+  which is how GDK titles work and is a place a Wine-based layer has to meet them.
+- Image facts worth having: PE32+ AMD64, GUI subsystem, base `0x140000000`, **185 MB of virtual
+  image**, 95 MB of `.text`, 71 MB of `.data`, ASLR and high-entropy VA on, DEP compatible, a
+  3.6 MB exception directory and a 1.2 MB relocation table. Sections named `.retplne`, `.voltbl`
+  and two `.xbld` blocks are DevKit tooling, not anything the MSVC docs describe. The load config
+  is 312 bytes and its `GuardFlags` offset is not one we can confirm offline, so `pe` reports the
+  words and names none of them - an earlier draft guessed and reported CET and XFG as on.
+
+The static table is not the whole surface: anything loaded with `LoadLibrary` at run time is
+invisible here, and the title ships `sl.reflex.dll` and `sl.interposer.dll`, which are almost
+certainly loaded that way - an interposer is by definition something injected into the import path.
+
 ## The frame, measured
 
 From the reference line's best long run — `victory-nvidia-play-20261130-123338-352`,
