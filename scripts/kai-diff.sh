@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Compare two runs, so "is this build better?" is answered without reading logs.
+#
+#   scripts/kai-diff.sh                 the last two runs, older first
+#   scripts/kai-diff.sh A.log B.log     any two, by name
+#   KEEP=4 scripts/kai-diff.sh          the last four, oldest first
+#
+# What it compares is what the frame line says a frame is made of, because the
+# hour run of 166bcabc on 2026-11-29 showed why: 51.3 ms a frame preparing, of
+# which 27.3 copying out and 17.8 copying back, with the card itself doing 3.9.
+# A build that changes the copies moves those; a build that changes resolution
+# or DLSS moves the card's number and leaves the rest, which is why frame rate
+# alone has been a poor judge of everything tried here.
+#
+# The same-place warning matters more than the numbers: two runs in different
+# parts of the game differ by more than any build does. The line of the log that
+# says what was being loaded is printed under each column for exactly that
+# reason - read it before believing the delta.
+set -uo pipefail
+
+LOGS=${LOGS:-/Data/Scarlet/prefix/drive_c/users/kaida/AppData/Local/victory/logs}
+keep=${KEEP:-2}
+if [ $# -ge 2 ]; then files=("$@"); else
+  mapfile -t files < <(ls -t "$LOGS"/*.log 2>/dev/null | head -"$keep" | tac)
+fi
+[ ${#files[@]} -ge 2 ] || { echo "need two runs to compare; found ${#files[@]} in $LOGS"; exit 1; }
+
+# One number per file, in column order.
+numbers=()
+for f in "${files[@]}"; do
+  t=$(mktemp); sed 's/\x1b\[[0-9;]*m//g' "$f" >"$t"
+  build=$(head -1 "$t" | grep -aoE 'commit=[0-9a-f]+' | head -1 | cut -d= -f2)
+  fps=$(grep -aoE '[0-9.]+ fps,' "$t" | cut -d' ' -f1 | sort -n | awk '{a[NR]=$1} END {if(NR) printf "%.1f", a[int(NR/2)+1]; else printf "-"}')
+  med() { grep -aoE "$1" "$t" | awk -v k="$2" '{s+=$k; if($k>m)m=$k} END {if(NR) printf "%.1f", s/NR; else printf "-"}'; }
+  # The number is taken with its parenthesis in the match ("(51.3 preparing"),
+  # so it has to be cleaned before awk reads it as a number: awk turns "(51.3"
+  # into 0 without complaint, and the preparing column said 0.0 for every run.
+  pre=$(grep -aoE '\([0-9.]+ preparing' "$t" | awk '{gsub(/[()]/,"",$1); s+=$1} END {if(NR) printf "%.1f", s/NR; else printf "-"}')
+  cop=$(med 'copies [0-9.]+ ms' 2)
+  bak=$(med '[0-9.]+ copying back' 1)
+  crd=$(med '[0-9.]+ on the GPU' 1)
+  waitms=$(grep -aoE '[0-9.]+ of it waiting for the card' "$t" | awk '{s+=$1} END {if(NR) printf "%.1f", s/NR; else printf "-"}')
+  ref=$(grep -ac "shader does not translate" "$t")
+  size=$(grep -aoE 'from [0-9]+x[0-9]+ to [0-9]+x[0-9]+' "$t" | tail -1)
+  # No line in the log names the part of the world the player is in, so the
+  # honest proxy is how much work a frame is: a run in a denser area draws more,
+  # and that is the difference that swamps most build-to-build deltas.
+  draws=$(grep -aoE '[0-9]+ draws/frame' "$t" | awk '{s+=$1; n++} END {if(n) printf "%.0f", s/n; else printf "-"}')
+  numbers+=("$build|$fps|$pre|$cop|$bak|$crd|$waitms|$ref|$size|${draws:-not said}|$(basename "$f" | sed 's/victory-nvidia-play-//;s/\.log//')")
+  rm -f "$t"
+done
+
+# Print as rows so a narrow terminal stays readable: one measure down, the runs
+# across. The first build name is the older run.
+printf '%-26s' "run (older first)"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[10]}"; done; echo
+printf '%-26s' "build"; for r in "${numbers[@]}"; do printf '%20s' "${r%%|*}"; done; echo
+labels=(fps preparing copies.out copying.back on.card waiting.of.back refusals)
+# 0-based: the fields are build fps preparing copies back card waiting refusals
+# size where name, so the seventh of them is index 7, not 8 - one off and every
+# row is the row above it, which is exactly what this did the first time.
+keys=(1 2 3 4 5 6 7)
+for i in "${!keys[@]}"; do
+  printf '%-26s' "${labels[$i]}"
+  for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[${keys[$i]}]}"; done
+  echo
+done
+printf '%-26s' "draws/frame"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[9]:-?}"; done; echo
+for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; echo "  upscaled in ${c[10]}: ${c[8]:-nothing said}"; done
+echo
+echo "Only the card's own number should move with resolution or DLSS; copies and"
+echo "copying back move with the copy path. If the two runs are in different parts"
+echo "of the game, read the 'where' line first and weigh the rest accordingly."
