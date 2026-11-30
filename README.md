@@ -98,9 +98,11 @@ What is not answered is the title itself — see `docs/uma.md` for the open list
    must not reach any code at all — which is what `crates/submit` is for.
 2. **Frame attribution in the ordinary log** from the first commit that renders: prepare, boundary
    traffic, moves decided, time on the card. A frame that cannot explain itself gets guessed at later.
-3. **Make the pool actually huge-paged.** A 2 GB mapping reached 1,058 MB of 2 MB pages, and the
-   re-arm curve shows what that costs: 25 ns a page while the backing is huge, 9,943 ns a page where
-   it falls back to 4 KB. Huge pages are the precondition for watching anything, not a tuning knob.
+3. **Measure huge-page backing with the agent off.** The re-arm curve says 25 ns a page while a range
+   is 2 MB-backed and 9,943 ns a page where it is not, so huge pages are the precondition for watching
+   anything, not a tuning knob. But the supply of contiguous memory is global: a fresh 512 MB pool got
+   100% early in a run and 0% once this process had eaten the machine, so the coverage figures on
+   record are void as predictions and need one clean run with the agent shut down.
 3. **Locality and texel counts per resource kind**, measured from real traffic, which is what
    `resident` is waiting on to stop being a model with assumed inputs.
 4. **VRAM as a cache under pressure** — 12 GB of card against an 11.7 GB working set, with eviction

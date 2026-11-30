@@ -132,8 +132,14 @@ consequences, both load-bearing:
 - **The curve is the pool's health check.** Where `ns a page` sits near 25 the range is huge; where it
   climbs the range is 4 KB-backed and the pool has failed at the one thing it exists to promise.
   `pool::Pool::huge_bytes_in_place()` says how much is backed; the curve says what that is worth. It
-  also says the current pool is not there: **1,058 of 2,048 MB**, so THP alone does not do it and
-  `vm.nr_hugepages` is 0 on this machine.
+  It also caught a measurement trap worth knowing about. A 2 GB pool here reported **1,058 of 2,048
+  MB** huge, and filling it in 512 MB chunks did not help - but a *fresh* 512 MB pool mapped while
+  that stalled pool was alive got **0 MB**, while the same fresh pool earlier in the same run got
+  **100%**. The supply of 2 MB-contiguous memory is global and exhaustible, and the process doing the
+  measuring was itself holding about 100 GB of it. So the cliff is real - huge-backed versus 4 KB
+  backing really is 400 apart - but **a coverage figure taken while the agent is awake says nothing
+  about the pool the title will get**, any more than a frame time does. `crates/pool --example huge`
+  prints that verdict by itself, and it should be read before any number in this file is quoted.
 
 Scanning a page is sixty-odd times cheaper than taking one fault on it, so the scan is the default.
 Nobody scans a whole 10 GB pool: that is 1.6 ms a frame.
