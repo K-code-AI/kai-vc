@@ -149,6 +149,33 @@ else
   exit 1
 fi
 
+# The five aliasing tests in victory-hle - the ones pull request 3850 brought and
+# the area it rewrote. Only these, and not the crate's other 424, because the full
+# run does not survive this machine: it dies partway through with exit status 5
+# after about 220 tests, printing three failures (crash-report registration, two
+# lifecycle tests) and never its summary. That is a test process taken down by
+# something in there - most likely the same guard-page behaviour that takes down
+# four `watch` tests in victory-gpu - and until it is understood, a gate that runs
+# it says nothing either way. The aliasing tests were run on their own and pass.
+hle_alias() {
+  if ! command -v wine >/dev/null 2>&1; then
+    return 0
+  fi
+  export WINEPREFIX="${KAI_TEST_WINEPREFIX:-/tmp/victory-gpu-tests}"
+  export WINEDEBUG=-all
+  export VK_DRIVER_FILES="${KAI_TEST_NOICD:-/tmp/victory-gpu-noicd}"
+  export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+  local log rc
+  log=$(mktemp)
+  echo "victory-hle: the page-aliasing tests, on their own, under Wine, no card"
+  cargo xwin test --release -p victory-hle --lib --target "$target" --offline alias >"$log" 2>&1
+  rc=$?
+  grep -aE "^test result|^error" "$log" | head -3
+  rm -f "$log"
+  return $rc
+}
+
 # And the crate the exe is mostly made of, so that a change there is not checked
 # by the compiler alone.
 gpu_tests || exit 1
+hle_alias || exit 1
