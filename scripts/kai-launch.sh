@@ -341,6 +341,14 @@ do_verdict() {
   # night's changes help", and asking someone with no time to run a second
   # command to find that out is asking too much. Two runs in different parts of
   # the game differ by more than a build does, which the table says for itself.
+  # And whether the switches this launcher means actually reached that run:
+  # under `play` an exported variable is not a channel, and a default that does
+  # not arrive has been mistaken for a default that did not work.
+  local g="$REPO/scripts/kai-settings.sh"
+  # `${1:-}`, not `$1`: do_verdict is called with no arguments and the script
+  # runs with `set -u`, so the plain form failed the expansion, silently, and
+  # the section was simply never there.
+  [ -f "$g" ] && bash "$g" "${1:-}" 2>/dev/null | sed 's/^/             /' && echo
   local d="$REPO/scripts/kai-diff.sh"
   if [ -f "$d" ]; then
     echo
