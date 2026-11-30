@@ -5042,8 +5042,11 @@ impl HostHeap {
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
             }
-            let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            // List views can be reused across heaps. Only make a twin when
+            // the shader translator can address the host's twin region.
+            let twin_slot = (victory_shader::emit::raw_views() != 0).then(|| views.slot(at + 1));
+            let twin = twin_slot.is_some() && twinned(&view);
+            let kept = make_twinned(&view, views.slot(at), twin_slot)?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -10082,6 +10085,11 @@ void main() {
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
         assert!(heap.make_listed(0x1234, rec, s0).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
+        LIST_VIEWS.with(|views| {
+            let views = views.borrow();
+            let entry = &views.as_ref().unwrap().made[&rec];
+            assert_eq!(entry.twin, victory_shader::emit::raw_views() != 0);
+        });
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
