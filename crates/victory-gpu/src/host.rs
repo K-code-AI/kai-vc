@@ -7100,6 +7100,15 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list");
+            // Each copy's hashes as they are now, looked at once. The take holds
+            // no lock (`card_take`), so with `VICTORY_SUBMIT_SPLIT` a later
+            // submission's take may make a copy's while this records; the sends'
+            // transitions, those below and the hash passes must go by one answer,
+            // or a pass runs over a copy left in COPY_DEST or UNORDERED_ACCESS
+            // with no barrier to a read state. A copy whose hashes come later is
+            // hashed whole by the take that made them, behind this on the queue.
+            // (Biskwit/VIctory-reloaded 4d3eae2, GPL-3.0-or-later.)
+            let befores: Vec<Option<u64>> = dirty.iter().map(|(shadow, _)| shadow.card_before_gpu()).collect();
             let (allocator, list) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
@@ -7129,11 +7138,11 @@ impl Host {
                                 }
                             }
                         }
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
+                        own.record(self, list, &dirty, &befores, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)),
                             upload_slot.as_ref().and_then(upq::Slot::bounce));
                     }
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
+                    for ((shadow, ranges), before) in dirty.iter().zip(&befores) {
+                        let Some((staging, _, _)) = shadow.card_sides() else {
                             continue;
                         };
                         if own.is_none() && !ranges.is_empty() {
@@ -7171,8 +7180,8 @@ impl Host {
                     let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
                     let jobs_gpu = shared.jobs.0.GetGPUVirtualAddress();
                     let jobs_cap = (shared.jobs.2 / 8) as u32;
-                    for (shadow, ranges) in &dirty {
-                        let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
+                    for ((shadow, ranges), before) in dirty.iter().zip(&befores) {
+                        let (Some(before_gpu), size) = (*before, shadow.card_hash_size()) else {
                             continue;
                         };
                         // No twin (it cost the card the copy's size again,

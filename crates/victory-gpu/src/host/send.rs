@@ -488,7 +488,8 @@ impl Own {
     }
 
     /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
+    /// `COPY_DEST`, the others in the common state. Those with a "before"
+    /// (`befores`, one for each of `dirty`, as the caller looked once) are
     /// left readable by compute shaders.
     ///
     /// # Safety
@@ -498,6 +499,7 @@ impl Own {
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+        befores: &[Option<u64>],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
     ) {
@@ -506,7 +508,7 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
-        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+        for (((shadow, _), copy), before) in dirty.iter().zip(&self.copies).zip(befores) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
@@ -518,9 +520,8 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
             if let Some(was) = state
-                && hashed
+                && before.is_some()
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
