@@ -226,6 +226,10 @@ launch_note() {
   local note="card ${CARD_FREE:-?} MB free of ${CARD_TOTAL:-?}, planning with ${CARD_BUDGET:-what the driver reports}"
   note="$note; priorities $([ "${NICE_LIMIT:-0}" -gt 0 ] && echo "may be raised (RLIMIT_NICE $NICE_LIMIT)" || echo "REFUSED (RLIMIT_NICE ${NICE_LIMIT:-0}): no thread boost, and pipeline waits are given up")"
   [ -n "${FOX:-}" ] && note="$note; started with --fox (cool_fox's set, the picture-changing ones included)"
+  # Whether this run evicts idle texture slots to make room, and why: a run with
+  # eviction on and one without are different measurements, and the frame's own
+  # numbers do not say which.
+  [ -n "${EVICT_TIGHT:-}" ] && note="$note; idle texture slots evicted for room (card tight at ${CARD_FREE} MB free; --set VICTORY_SLOT_EVICT=0 to stop)"
   note="$note; vkd3d ${VKD3D_CONFIG}; launcher $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   export VICTORY_LAUNCH_NOTE="$note"
 }
@@ -489,6 +493,21 @@ CARD_FREE=""; CARD_BUDGET=""
 card_note
 fox=("${SET_DEFAULTS[@]}")
 [ -n "$CARD_BUDGET" ] && fox+=("VICTORY_VRAM_BUDGET_MB=$CARD_BUDGET")
+# With the card tight, the room for the textures being asked for comes from the
+# idle ones, and `VICTORY_SLOT_EVICT` is off by default because of what the look
+# cost: 28 to 79 ms a second on an 8 GB card (upstream #1644), 57 to 104 ms a
+# sweep on their RTX 4080 at 4K with about 58,000 title textures - every title
+# texture under the table's lock, then every slot of every heap, on the
+# submitting thread, before a submission. That is a hitch a second, guaranteed,
+# which is why it has been off. This build carries the look off to a thread of
+# its own (upstream pull request 3750) and re-checks each victim before evicting
+# it, so the cost argument is gone and the tight card gets its room. Below
+# 2,600 MB free is where our own runs start asking for texture room.
+# `--set VICTORY_SLOT_EVICT=0` is the way back, and it wins: a name the caller
+# set by hand is left to them, as with every switch here.
+if [ -n "$CARD_FREE" ] && [ "${CARD_FREE:-0}" -lt 2600 ]; then
+  fox+=("VICTORY_SLOT_EVICT=1"); EVICT_TIGHT=1
+fi
 [ -n "${FOX:-}" ] && fox+=("${SET_FOX[@]}")
 for pair in "${fox[@]}"; do
   name=${pair%%=*}; taken=0
