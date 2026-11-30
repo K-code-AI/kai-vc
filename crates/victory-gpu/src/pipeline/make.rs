@@ -501,17 +501,52 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Whether raising a worker for a waiting draw has been refused. -1: not tried
+/// yet, 0: refused, 1: it works.
+///
+/// Under Wine this is the whole difference between a wait that pays and one
+/// that only spends the frame: workers run below every title thread on purpose,
+/// and a draw waiting for a pipeline is made good by putting that one worker
+/// ahead. Where the account may not lower niceness at all - which is every
+/// Proton start until the user is in the group that grants it, since Wine asks
+/// for priorities the same way - the worker stays behind the title's own threads
+/// for all the waiting, on a machine whose cores the title is already filling.
+static RAISE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+fn raise_refused() -> bool {
+    RAISE.load(Ordering::Relaxed) == 0
+}
+
+/// Records what the last priority change achieved, and says it once when it
+/// first fails: the same limit costs about 15 ms a frame of thread scheduling
+/// (measured by cool_fox under Proton on an RTX 5060: 120 -> 105 ms, p90
+/// 140 -> 114, once it was allowed) and every pipeline wait in this file.
+fn note_raise(ok: bool) {
+    let now = i8::from(!ok);
+    if RAISE.swap(now, Ordering::Relaxed) != now && !ok {
+        tracing::warn!(
+            "thread priorities refused: Wine could not raise a pipeline worker, so a draw no              longer waits for its pipeline. The same limit costs about 15 ms a frame:              `sudo usermod -aG gamemode <user>` and log in again (@gamemode - nice -10).              VICTORY_PIPELINE_WAIT_MS=<ms> sets a wait anyway"
+        );
+    }
+}
+
+/// Waiting allowed per title frame, over all threads: 500 ms, `VICTORY_PIPELINE_WAIT_MS`
+/// to change it, and nothing where priorities cannot be raised - see [`RAISE`].
 fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    let asked = *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
-    })
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let asked = millis.map(Duration::from_millis);
+        tracing::info!(
+            millis = millis.unwrap_or(500),
+            asked = asked.is_some(),
+            "host pipeline wait budget per frame"
+        );
+        asked
+    });
+    asked.unwrap_or_else(|| if raise_refused() { Duration::ZERO } else { Duration::from_millis(500) })
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -916,8 +951,12 @@ fn boost(p: &Pending, up: bool) {
             return;
         }
         let priority = if up { THREAD_PRIORITY_NORMAL } else { base_priority(screens_only) };
-        if SetThreadPriority(thread, priority) != 0 && up {
-            BOOSTED.fetch_add(1, Ordering::Relaxed);
+        let raised = SetThreadPriority(thread, priority) != 0;
+        if up {
+            note_raise(raised);
+            if raised {
+                BOOSTED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         CloseHandle(thread);
     }
