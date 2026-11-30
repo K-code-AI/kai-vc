@@ -147,6 +147,11 @@ $settings = @{
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
     VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Submitting thread: a submission prepared while the one before is sent, big card copies compared
+    # only where written lately, table entries a list brought up to date left as they are. Measured
+    # together on an RTX 5080, native 1440p: +4-5 fps (30.9/30.1 -> 36.4/34.2), frames over 50 ms
+    # 29-44 -> 2-25 per 1,000. As `victory play`.
+    VICTORY_SUBMIT_SPLIT = '1'; VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_TABLE_SAME = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。

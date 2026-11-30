@@ -117,6 +117,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),
+    // Submitting thread: a submission prepared while the one before is sent, big card copies
+    // compared only where written lately, table entries a list brought up to date left as they
+    // are. Together on an RTX 5080, native 1440p: +4-5 fps (30.9/30.1 to 36.4/34.2), frames over
+    // 50 ms 29-44 to 2-25 per 1,000.
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_LAZY_NARROW", "1"),
+    ("VICTORY_TABLE_SAME", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
