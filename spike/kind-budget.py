@@ -14,7 +14,7 @@ Three kinds of traffic, from the busy window of that run (263 frames under 20 fp
 
   copies out      35.6 ms  60.3 MB   CPU-written data pushed to the card
   textures         4.7 ms  54.4 MB   texture uploads
-  copying back    20.1 ms   0.89 MB   readback, 45 MB/s, none of it waiting on the card
+  copying back    20.1 ms   0.89 MB   discovery, not transfer: 375 MB compared to return 1 MB
 
 and two that are not boundary traffic but decide the frame anyway:
 
@@ -45,7 +45,14 @@ CARD_MS = 22.6
 # --- assumptions, each one a knob a measurement can turn -----------------------------------------
 PROMOTED = 0.25       # share of sampled bytes the card reads scattered enough to earn VRAM
 WRITE_PERIOD = 30.0   # frames between CPU writes to a promoted resource (1 second at 30 fps)
-READBACK_BATCH = 8.0  # how many of the reference's readback operations one wait covers
+# The reference finds what the card wrote by snapshotting every declared range and comparing it
+# afterwards: `victory-gpu/src/shadow.rs` records run 86 at 7,024 declared ranges a frame and 375 MB
+# compared after the card ran, in 563 pieces, "51 ms a frame of snapshots and 35 ms of comparing, one
+# thread, bound by one core's memory speed", with VICTORY_WIDE_BACK parallelising it. A later run
+# spent 26 ms a frame comparing and copied 1.0 MB of it back. So this kind is discovery cost, and the
+# question is not how well it batches - it is whether we have to do it at all. We do not: we build the
+# submission, so we know which resources it writes. Readback becomes the bytes moved, at the measured
+# boundary rate, plus the one wait for the card that anyone paying readback pays.
 BYTES_PER_TEXEL = 4.0 # RGBA8; the real number comes from the format the host will pass
 
 
@@ -68,8 +75,9 @@ def main():
     host_ms = 0.0
     for name, ms, mb, route in KINDS:
         if name == "copying back":
-            ours = ms / READBACK_BATCH
-            note = f"{ours:.1f} ms batched ({READBACK_BATCH:.0f} ops to a wait)"
+            ours = copy_ms(mb)
+            note = (f"{ours:.2f} ms of transfer, no discovery: the submission says what it wrote, "
+                    f"so nothing is compared ({ms:.1f} ms was discovery)")
         else:
             resident = mb * (1.0 - PROMOTED)
             promoted = mb * PROMOTED
@@ -113,7 +121,7 @@ def main():
         for period in (1.0, 5.0, 30.0, 300.0):
             resident_mb = 114.7 * (1.0 - promoted)
             promoted_mb = 114.7 * promoted
-            v = scan_ms(resident_mb) + copy_ms(promoted_mb) / period + 20.1 / READBACK_BATCH
+            v = scan_ms(resident_mb) + copy_ms(promoted_mb) / period + copy_ms(0.89)
             row += f"{v:>14.2f}"
         print(f"  {promoted:>8.0%} {row}")
 

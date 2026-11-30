@@ -163,24 +163,30 @@ script names every assumption so a measurement can replace one without re-readin
 |---|---|---|---|
 | copies out | 35.6 ms, 60.3 MB | **0.37 ms** | 45 MB sampled where it lies; 15 MB copied once a second, not once a frame |
 | textures | 4.7 ms, 54.4 MB | **0.33 ms** | 41 MB in place, 14 MB refreshed on write |
-| copying back | 20.1 ms, 0.89 MB | **2.5 ms** | not deleted - batched, assumed 8 operations to one wait |
-| | **60.4 ms** | **3.2 ms** | boundary traffic 115.5 MB/frame → 28.7 MB |
+| copying back | 20.1 ms, 0.89 MB | **0.64 ms** | that 20.1 ms was *discovery*, not transfer - 375 MB compared to return about 1 MB. We build the submission, so we know what it wrote and compare nothing |
+| | **60.4 ms** | **1.34 ms** | boundary traffic 115.5 MB/frame → 28.7 MB |
 
-The frame's submitting thread then has `preparing` 62.3 ms plus 3.2 ms of boundary work instead of
-122.7 ms: **15.3 fps, with the card's 22.6 ms overlapping the host's.** So the pool does what it was
-built for - it removes 95% of the boundary work - and **`preparing` becomes 95% of what is left.**
+The frame's submitting thread then has `preparing` 62.3 ms plus 1.34 ms of boundary work instead of
+122.7 ms: **15.7 fps, with the card's 22.6 ms overlapping the host's.** So the pool does what it was
+built for - it removes 98% of the boundary work - and **`preparing` becomes 98% of what is left.**
 That is the arithmetic behind the standing claim that 30 fps needs both halves, stated as a share
 rather than a hunch.
 
 Two things the table makes sharp rather than debatable:
 
-- **The remaining cost is dominated by an assumption, not a measurement.** Readback batching is 2.5
-  of the 3.2 ms. If the title's readbacks batch 20 deep rather than 8, this falls to about 1 ms; if
-  they cannot batch, it stays near 20 ms and the pool's win is capped. The number to go and get is
-  the count of readback operations per frame, which the reference log's own fields carry.
+- **Readback was not what it looked like.** The reference finds what the card wrote by snapshotting
+  every declared range and comparing it afterwards: `victory-gpu/src/shadow.rs` records run 86 at
+  **7,024 declared ranges a frame and 375 MB compared after the card ran**, in 563 pieces, "51 ms of
+  snapshots and 35 ms of comparing, one thread, bound by one core's memory speed", with
+  `VICTORY_WIDE_BACK` - on by default - spreading it over threads. A later run spent 26 ms a frame
+  comparing and copied **1.0 MB** of it back. That is discovery cost, and the answer is not to batch
+  it but not to do it: our layer builds the submission, so it knows which resources were written, and
+  the kind costs 0.64 ms of transfer plus the one wait for the card that any readback pays. What is
+  still unknown is a question about the title rather than about us - how much of what the card writes
+  the title then reads on the CPU - and the first real traffic answers it.
 - **Promotion only pays when writes are rare, exactly as the cost model insists.** At 25% promoted,
-  a refresh every 30 frames costs 3.2 ms a frame; the same promotion with those resources rewritten
-  *every* frame costs 23.2 ms, and at 50% promoted 43.8 ms. The budget table and `crates/resident`
+  a refresh every 30 frames costs 1.34 ms a frame; the same promotion with those resources rewritten
+  *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
   agree from opposite directions: the danger is not copying, it is copying something that changed.
 
 ## Limits, stated honestly

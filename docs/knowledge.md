@@ -171,6 +171,14 @@ a per-copy kernel asking, and our own measurement of one such asking is 304 ns (
 here: it asks once about the frame and reads the answers, because asking per thing is what this title's
 volume makes expensive.
 
+**Copying back is discovery, not transfer.** `victory-gpu/src/shadow.rs` snapshots every range a
+submission declared and compares it after the card ran to find what came back. Run 86: **7,024 declared
+ranges a frame, 375 MB compared in 563 pieces, 51 ms of snapshots and 35 ms of comparing, one thread,
+bound by one core's memory speed.** `VICTORY_WIDE_BACK`, on by default, only spreads the same work over
+threads; a later run spent 26 ms a frame comparing and copied **1.0 MB** back. So this kind scales with
+what is looked at, not with what is returned - which is why 0.89 MB a frame cost 20 ms. A layer that
+built the submission knows what it wrote and pays nothing for finding out.
+
 **What the 9.5 ms actually was, separated on this machine.** Walking 8,947 items eight times and
 checking one flag each time costs **0.020 ms** - **0.2% of it** (`crates/submit`, `--example shape`).
 The remaining 9.47 ms is about **132 ns a step** of work done *per step*: locks, driver calls,
