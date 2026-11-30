@@ -3039,11 +3039,47 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
 /// and a range `[address, end)` its shaders may have written, declared and
 /// not yet done), the 64 KiB pieces that differ from the snapshot, as
 /// [`Shadow::copy_back_with`] takes them; found on several threads.
+/// The six title ranges compared the most since [`take_scan_top`] last drained
+/// them, as (where the buffer starts, bytes compared).
+///
+/// The frame line says how much was compared; this says where, which is the
+/// difference between a fix and a guess. The 19:32 run of 7bd6c202 spent 26 ms a
+/// frame comparing and copied 1.0 MB of it back, and nothing in the log said
+/// what was being looked at - one heap of a hundred and seventy MB, or forty
+/// buffers of a few MB each, are opposite problems with the same total.
+static SCAN_TOP: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps `bytes` against the buffer at `start`, of the six biggest so far.
+fn note_scanned(start: u64, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let mut top = SCAN_TOP.lock().unwrap_or_else(|e| e.into_inner());
+    match top.iter().position(|(s, _)| *s == start) {
+        Some(i) => top[i].1 += bytes as u64,
+        None if top.len() < 6 => top.push((start, bytes as u64)),
+        None => {
+            let least = top.iter().enumerate().min_by_key(|(_, (_, b))| *b).map(|(i, _)| i);
+            if let Some(j) = least.filter(|i| bytes as u64 > top[*i].1) {
+                top[j] = (start, bytes as u64);
+            }
+        }
+    }
+}
+
+/// Drains and returns the biggest comparers, largest first.
+pub(crate) fn take_scan_top() -> Vec<(u64, u64)> {
+    let mut top = std::mem::take(&mut *SCAN_TOP.lock().unwrap_or_else(|e| e.into_inner()));
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    top
+}
+
 pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
     let scans = work
         .iter()
         .map(|(shadow, address, end)| {
             let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+            note_scanned(shadow.start, to.saturating_sub(from));
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {

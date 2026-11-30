@@ -14001,6 +14001,18 @@ impl Meter {
         } else {
             format!("{back_ms:.1} copying back {back_mb:.1} MB")
         };
+        // Where the comparing went, when it is worth asking: the same total over
+        // one heap and over forty buffers are opposite problems.
+        let top = crate::shadow::take_scan_top();
+        if scan_ms > 2.0 && !top.is_empty() {
+            let said = top
+                .iter()
+                .take(3)
+                .map(|(at, bytes)| format!("{at:#x} {}", bytes >> 20))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::info!("the comparing was in, most first (MB since the last line): {said}");
+        }
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
