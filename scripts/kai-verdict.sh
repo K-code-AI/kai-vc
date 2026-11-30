@@ -183,6 +183,8 @@ _starve=$(grep -aoE 'written [0-9]+ frames ago' "$tmp" | awk '{s+=$2; if($2>m)m=
 _due=$(grep -aoE '[0-9]+ of them due' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d waiting at once (mean %.0f)", m, s/NR; else printf "-"}' || true)
 _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END {if(NR) printf "%.1f ms comparing %.0f MB", s/NR, b/NR; else printf "not told (a build before the comparing was timed)"}' || true)
   echo "  not drawn: ${_drops}"
+  _sig=$(grep -aoE "the drops' own pipelines, since the start: .*" "$tmp" | tail -1 | sed -E 's/^[^:]+: //; s/, [0-9]+ others/ (+\1 others)/' || true)
+  [ -n "$_sig" ] && echo "             the pipelines behind them: ${_sig:0:150}"
   echo "  steps    : ${_steps}; ${_refr}"
   echo "             ${_sift}"
   echo "  locks    : ${_locks}"
