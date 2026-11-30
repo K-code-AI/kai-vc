@@ -26,6 +26,15 @@ Two conclusions that survive any rewrite:
   frame** (worst 1,306), and 217 draws a frame not drawn at all (worst 2,374), of which
   10,660,780 were ray-tracing hits shaded without a BVH.
 
+- **Per-operation host work is the enemy, and someone else has measured it independently.**
+  foxhound (readmet3xt-lab, commit `dd8c48a`, RTX 4070 + Ryzen 5 5600X, Series S) had each refresh
+  of a guarded view-memory range take the guard's lock on its own: 156 guards a frame, 20 ms of
+  guarding and 5 ms of publishing. Having one submission guard the ranges its steps refresh in a
+  single asking, and letting the refreshers read a journal without a lock, took it to 60 guards,
+  7 ms and 1 ms, with lock waits on the submitting thread down from 6.2% to 2.6% of its time.
+  Same shape as our own conclusion from the reference line's 8,947 tracked steps: ask once about
+  what changed, never once per thing.
+
 ## Memory
 
 - **CPU reads of card memory cost 0.02 GB/s over large-BAR, 0.16 GB/s write-combined,

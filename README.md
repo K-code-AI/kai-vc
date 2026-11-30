@@ -24,8 +24,9 @@ The driver moved on 2026-11-29, so any baseline from before that is against a di
 | | |
 |---|---|
 | `main`, tag `reference/victory-layer-20261130` | the layer we built in **a week** (2026-11-23 to 2026-11-30): crash fixed, 12.3 fps median in a demanding area. Worktree `/Data/Scarlet/kai-vc`, still installed and still what the game is played with. Its launcher `scripts/kai-launch.sh`, its `scripts/kai-verdict.sh` and its 455 files of policy checks are all readable reference |
-| `upstream` trustno1-coder/VIctory-NVIDIA | the base: code, issues, other people's measurements |
-| `coolfox`, `kelvaroq`, foxhound | forks with their own fixes and their own numbers |
+| `upstream` trustno1-coder/VIctory-NVIDIA | the base: code, issues, other people's measurements. Active daily |
+| **foxhound** (readmet3xt-lab) | clone at `/Data/Scarlet/sources/foxhound`. Not a replacement for the base — 46 commits of its own and 3,728 behind upstream, and its flagship dispatch-batching commit is a port of one already in the base. What is worth taking is its **host-side batching**, measured on Series S hardware: refresh guards 156 → 60 a frame, guarding 20 ms → 7 ms, publishing 5 ms → 1 ms. Its headline frame rates ride on DLSS frame generation, which our bar does not count |
+| `coolfox` (DoubleGhosty), `kelvaroq` (stellarr-studio) | forks with their own fixes and their own numbers |
 | vktory6/VKtory | AMD-focused, with a Rust D3D12-on-Vulkan backend (vkback) and the best memory notes anywhere |
 
 ## Rules in force
