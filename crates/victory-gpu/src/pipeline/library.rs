@@ -246,9 +246,29 @@ impl Blob {
         let next = dir.join(NEXT_FILE);
         if next.exists()
             && let Some(_lock) = writer(dir, std::time::Duration::ZERO)
-            && std::fs::rename(&next, &path).is_err()
         {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
+            // The run before may still be ending (its driver teardown, `ending`) with the old
+            // file mapped, and Wine refuses a rename over a mapped file: asked again a while.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut renamed = std::fs::rename(&next, &path).is_ok();
+            while !renamed && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                renamed = std::fs::rename(&next, &path).is_ok();
+            }
+            if !renamed {
+                // Still refused: the newer library is read from where it lies, into memory, so
+                // neither file stays mapped and the next save can take the old one's place.
+                match std::fs::read(&next) {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        tracing::warn!(
+                            bytes = bytes.len(),
+                            "the host pipeline library saved last could not take the old one's place: read from beside it"
+                        );
+                        return Blob::Held(bytes);
+                    }
+                    _ => tracing::warn!("the host pipeline library saved last could not take the old one's place"),
+                }
+            }
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
@@ -1337,7 +1357,14 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    match std::fs::rename(tmp, dir.join(LIBRARY_FILE)) {
+        Ok(()) => {
+            // An older one left beside it would take this one's place at the next start.
+            let _ = std::fs::remove_file(dir.join(NEXT_FILE));
+            Ok(())
+        }
+        Err(_) => std::fs::rename(tmp, dir.join(NEXT_FILE)),
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over

@@ -198,6 +198,20 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   # MB said otherwise.
   _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
     | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  # A pipeline-library save that could not take the old one's place. Under Wine a
+  # rename over a file the previous run still has mapped is refused, so the run
+  # before saved a newer library beside the old one and nobody read it: the
+  # start mapped the older file and that run's newly made pipelines had to be
+  # translated again (upstream measured one case of 3,031 shaders lost). Builds
+  # with the fix read it from where it lies instead, so this same line means
+  # nothing was lost - the launcher's stamp in the header says which build it was.
+  _lib=$(grep -ac "could not take the old one" "$tmp" || true)
+  if [ "${_lib:-0}" -gt 0 ]; then
+    echo "  library  : $_lib time(s) the newer pipeline library could not take the old one's place"
+    echo "             $(grep -ao "bytes = [0-9]*" "$tmp" | head -1 || true) - a build with the Wine fix read it from beside the old one and lost nothing; an older one mapped the older library and re-translated those pipelines"
+  else
+    echo "  library  : no refused save in this run"
+  fi
   # Which of the two ways of asking "has anything changed here" was in effect.
   # They are alternatives, not additions - the batched read takes precedence - so
   # two runs compared across them are not comparable, and neither name is in the
