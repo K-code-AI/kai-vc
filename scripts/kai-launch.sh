@@ -12,6 +12,8 @@
 #   play --lean                          grow memory windows instead of remaking them
 #   play --diag                          the diagnostics build: a 5-minute measurement
 #                                        of where the copying time goes, not a play
+#   play --fox                           cool_fox's whole NVIDIA/Proton set, the
+#                                        picture-changing ones included
 #   play -- --series-x --fps 60          other arguments; see below
 #
 # It writes the F1 menu's file (victory-settings.txt) before starting, because
@@ -53,6 +55,61 @@ SETTINGS=${VICTORY_SETTINGS:-${LOGS%/*}/victory-settings.txt}
 # The arguments Lutris was given, kept as the default so a plain `play` is the
 # configuration this machine was measured with.
 ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
+
+# cool_fox's NVIDIA-under-Proton profile, as `--set` arguments
+# (DoubleGhosty/cool_fox scripts/play-proton.sh; they run `victory run`, which
+# respects the environment, so they export - on our base `play` clears VICTORY_*
+# from the environment and `--set` is the channel that reaches it, and beats the
+# settings file too). Their measurements are on an RTX 5060 and a 5070 Ti under
+# Proton, which is close enough to this card to be worth the change of default.
+#
+#   CARD_ROOM_FOR_TARGETS_MB=768   the default 3,072 leaves room on the card for
+#       render targets not made yet; the Series S prologue peaks at ~1.36 GB of
+#       them, so ~1.7 GB stood unused while textures waited - the oldest due
+#       texture waited 1,163 frames, and 55 with 1536. Faces came out black in
+#       the opening cutscene at 1536; at 768 they did not. This card has 2 GB
+#       free with a desktop full, so the 3 GB reservation is the wrong size here.
+#   JOIN_COPIES=1, MAP_THREADS=1   fewer, wider copies out, mapped side by side.
+#   TEXTURE_NO_WAIT=1, UPLOAD_AHEAD=1, LEVELS_ON_DEMAND=1
+#       the texture path not standing still for the card.
+#   GUARD_REST=50000               a protection change costs far more under Wine
+#       (Wine's lock, every core's TLB): blocks made read-only 861 -> 461 and
+#       faults 478 -> 364 with the rest at 50 ms instead of 3.
+#   WC_NO_BACK_MIN_KB=1024         what shaders write into big write-combined
+#       memory the title's CPU never reads stays on the card: copying back
+#       27 -> 11 ms a frame, preparing 79 -> 67.
+SET_DEFAULTS=(
+  VICTORY_CARD_ROOM_FOR_TARGETS_MB=768
+  VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
+  VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
+  VICTORY_GUARD_REST=50000 VICTORY_WC_NO_BACK_MIN_KB=1024
+)
+# Their whole set, for `--fox`: the rest of what they run, including the ones
+# that change the picture (AMBIENT, HAIR) and the renderer-port work, which is
+# off here because nothing on this machine has measured it yet.
+SET_FOX=(
+  VICTORY_PORT_CBV=1 VICTORY_WIDE_BACK=1 VICTORY_RELAY_COPY=1
+  VICTORY_CARD_STEPS=2 VICTORY_INDIRECT_WINDOW=1 VICTORY_INDIRECT_BATCH=2
+  VICTORY_CARD_AWAKE=1 VICTORY_CARD_REHASH_RUNS=1 VICTORY_COMMITTED_QUERY=1
+  VICTORY_SHOW_AFTER=1 VICTORY_THIN=0 VICTORY_JOIN_PARTS=0 VICTORY_TEXTURE_GUARD=0
+  VICTORY_HAIR=1 VICTORY_AMBIENT=1 VICTORY_AMBIENT_AIR=1.5
+)
+
+# Thread priorities: the largest single number available on this machine, and it
+# needs no build. Wine gives the title's threads the priorities it asks for - the
+# title ahead of our pipeline workers and streaming - only if it may lower
+# niceness at all, which needs a hard RLIMIT_NICE above 0. Here it is 0, so all
+# ~140 threads of the title and the layer sit at the same niceness on six cores.
+# cool_fox measured the same under Proton on an RTX 5060: 120 -> 105 ms a frame,
+# p90 140 -> 114, once the limit allowed it. This machine has the group that
+# grants it (@gamemode - nice -10, /etc/security/limits.d/10-gamemode.conf) and
+# kaida is not in it; adding it is one command and a new session.
+nice_note() {
+  local hard; hard=$(ulimit -He 2>/dev/null || echo 0)
+  [ "${hard:-0}" -gt 0 ] && { say "priorities: Wine may raise them (RLIMIT_NICE $hard)"; return 0; }
+  say "priorities: Wine CANNOT raise thread priorities here (RLIMIT_NICE $hard)."
+  say "             worth ~15 ms a frame:  sudo usermod -aG gamemode $USER   then log in again"
+}
 
 wine_bin() {
   # The runner's own wine, which is what a wine-runner game gets in Lutris. The
@@ -251,10 +308,11 @@ while [ $# -gt 0 ]; do
     --keep-settings) KEEP_SETTINGS=1; shift ;;
     --fast) FAST=1; shift ;;
     --lean) LEAN=1; shift ;;
+    --fox) FOX=1; shift ;;
     --diag) DIAG=1; shift ;;
     --warmup) WARMUP=${2:-90}; shift 2 ;;
     --) shift; args=("$@"); break ;;
-    -h|--help) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) args+=("$1"); shift ;;
   esac
 done
@@ -287,8 +345,18 @@ else
   args=("${ARGS_DEFAULT[@]}")
 fi
 
+# The switches, added last so they are the last word - and a name the caller set
+# with their own `--set` is left to the caller, whoever that is.
+fox=("${SET_DEFAULTS[@]}")
+[ -n "${FOX:-}" ] && fox+=("${SET_FOX[@]}")
+for pair in "${fox[@]}"; do
+  name=${pair%%=*}; taken=0
+  for g in "${args[@]}"; do case "$g" in "$name="*) taken=1 ;; esac; done
+  [ $taken -eq 0 ] && args+=(--set "$pair")
+done
+
 case "$mode" in
-  check) do_check; exit 0 ;;
+  check) nice_note; exit 0 ;;
   verdict) do_verdict; exit 0 ;;
   warm) do_warm; exit 0 ;;
   desktop) do_desktop; exit 0 ;;
@@ -323,6 +391,7 @@ if [ -z "${KEEP_SETTINGS:-}" ]; then own_settings; own_switches; fi
 
 started=$(date +%s)
 say "starting : $w $EXE ${args[*]}"
+nice_note
 say "           log: $(ls -t "$LOGS"/*.log 2>/dev/null | head -1) (the run makes a newer one)"
 
 # The environment Lutris was configured with, and the DLL overrides that were in
@@ -336,6 +405,12 @@ export DXVK_ENABLE_NVAPI=1
 # the Lutris entry carried live in the environment for months without effect.
 # They are left alone rather than moved into the settings file, since every run
 # so far has gone without them and nothing says the game prefers them on.
+# vkd3d-proton keeps its upload heaps in the card's CPU-visible memory unless
+# told otherwise. cool_fox: `no_upload_hvv` moves them to the PC's memory, about
+# 0.5 GB of the card back, frames no slower (their #140, ~1 GB there). With a
+# desktop holding 10 of this card's 12 GB, half a gigabyte is not a rounding
+# error; it is also what the ~2 GB left has to cover the texture queue with.
+export VKD3D_CONFIG=${VKD3D_CONFIG:-no_upload_hvv}
 export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}
 export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-12000000000}
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
