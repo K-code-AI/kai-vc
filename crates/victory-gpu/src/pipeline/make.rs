@@ -83,6 +83,9 @@ pub(crate) struct Pending {
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
     ran_out: AtomicBool,
+    /// How long draws have waited for it as a pass over the screen, over all
+    /// frames (microseconds; [`wait`]).
+    screen_waited_us: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -368,6 +371,7 @@ impl Pending {
             screen_dropped: AtomicU64::new(u64::MAX),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
+            screen_waited_us: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -550,7 +554,9 @@ fn wait_budget() -> Duration {
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// 10 s; 0: like the others). Below the title's 30 s watchdog. It is also
+/// what any one pass is waited for in all, over every frame that draws it
+/// ([`wait`]).
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -1088,13 +1094,43 @@ fn screen_wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_SCREEN_WAIT_EVERY_FRAME=1`: a pass over the screen is waited for
+/// up to the screen's budget in every frame that draws it, for as long as it
+/// is not made, as before. Off by default ([`wait`]).
+fn screen_wait_every_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
+///
+/// A pass over the screen is waited for up to the screen's budget in all,
+/// not in every frame: one still not made after that waits as other draws
+/// do, within the frame's budget for them (`VICTORY_SCREEN_WAIT_EVERY_FRAME=1`:
+/// the screen's budget every frame, as before). A pass the title draws every
+/// frame (the pause menu's map) whose pipeline is not made within the budget
+/// held each frame for the budget again, for as long as it was not made:
+/// 9 to 10 s a frame on the map, the game seen as frozen (#3059, #3467). The
+/// wait also ends when the memory guard puts the build off: nothing makes it
+/// until its pause is over.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.waits_as_screen();
-    if screen && p.ran_out.load(Ordering::Relaxed) {
+    wait_within(p, frame, screen_budget(), wait_budget());
+}
+
+/// [`wait`], with the budgets of passes over the screen and of other draws.
+fn wait_within(p: &Pending, frame: u64, screen_budget: Duration, draw_budget: Duration) {
+    let as_screen = p.waits_as_screen();
+    if as_screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    // What is left of this pass's own allowance (none: it waits as others do).
+    let allowance = if screen_wait_every_frame() {
+        Duration::MAX
+    } else {
+        screen_budget.saturating_sub(Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed)))
+    };
+    let screen = as_screen && !allowance.is_zero();
+    let budget = if screen { screen_budget } else { draw_budget };
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
@@ -1118,7 +1154,8 @@ fn wait(p: &Pending, frame: u64) {
         }
         let left = budget
             .saturating_sub(spent.1)
-            .min(room.unwrap_or(Duration::MAX));
+            .min(room.unwrap_or(Duration::MAX))
+            .min(if screen { allowance } else { Duration::MAX });
         if shared {
             spent.1 += left;
         }
@@ -1135,7 +1172,8 @@ fn wait(p: &Pending, frame: u64) {
     }
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    // (A build put off for memory notifies too: nothing makes it now.)
+    while p.made.get().is_none() && !p.retry_waits() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1148,6 +1186,19 @@ fn wait(p: &Pending, frame: u64) {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    if screen {
+        let us = waited.as_micros() as u64;
+        let before = Duration::from_micros(p.screen_waited_us.fetch_add(us, Ordering::Relaxed));
+        if p.made.get().is_none() && before < screen_budget && before + waited >= screen_budget && !screen_wait_every_frame() {
+            tracing::info!(
+                ms = (before + waited).as_millis() as u64,
+                frame,
+                formats = ?target_formats(p),
+                shaders = ?p.shaders,
+                "a pass over the screen waited for its whole budget in all, its pipeline not made: later frames wait for it as for other draws until it is made (VICTORY_SCREEN_WAIT_EVERY_FRAME=1: the whole budget every frame)"
+            );
+        }
+    }
     if screen
         && screen_wait_once()
         && p.made.get().is_none()
@@ -1987,6 +2038,60 @@ mod tests {
         let own: OnceLock<Option<u32>> = OnceLock::new();
         assert!(settle(&own, None, false));
         assert_eq!(own.get(), Some(&None));
+    }
+
+    /// A pass over the screen that is not made is waited for its budget once
+    /// in all, not in every frame that draws it: then as other draws are.
+    /// (Budgets of 300 ms and 20 ms stand for 10 s and 500 ms.)
+    #[test]
+    fn a_pass_over_the_screen_holds_frames_for_its_budget_once_in_all() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(p.waits_as_screen());
+        let (screen, draw) = (Duration::from_millis(300), Duration::from_millis(20));
+        let frame = u64::MAX - 1000;
+        let began = Instant::now();
+        wait_within(&p, frame, screen, draw);
+        let first = began.elapsed();
+        assert!(first >= Duration::from_millis(290), "the first frame waits the whole budget: {first:?}");
+        // Then each frame waits as other draws do.
+        for i in 1..5 {
+            let began = Instant::now();
+            wait_within(&p, frame + i, screen, draw);
+            let took = began.elapsed();
+            assert!(took < Duration::from_millis(150), "frame {i} held {took:?}");
+        }
+        assert!(p.made.get().is_none());
+    }
+
+    /// A draw waiting for a pipeline whose build the memory guard puts off
+    /// meanwhile stops waiting then, not at the end of its budget, and keeps
+    /// what is left of its allowance.
+    #[test]
+    fn a_wait_ends_when_its_build_is_put_off() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+        let waiter = {
+            let p = Arc::clone(&p);
+            std::thread::spawn(move || {
+                let began = Instant::now();
+                wait_within(&p, u64::MAX - 2000, Duration::from_secs(5), Duration::from_millis(20));
+                began.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        p.make_with(|| {
+            crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        let waited = waiter.join().unwrap();
+        assert!(p.made.get().is_none() && p.retry_waits(), "put off, not refused");
+        assert!(waited < Duration::from_secs(2), "ended with the put-off: {waited:?}");
+        let charged = Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed));
+        assert!(charged < Duration::from_secs(2), "only what was waited is charged: {charged:?}");
     }
 
     /// The same through [`Pending::make_with`]: the first build is put off for
