@@ -201,6 +201,16 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   echo "  card     : ${_mem}"
   echo "  steps    : ${_steps}; ${_refr}"
   echo "             ${_sift}"
+  # How much of the work in the command lists is the refreshes rather than the
+  # copies, and which switches move that path. On 2026-11-29 the worst frame
+  # spent 80 of its 131 ms in the lists' steps refreshing 9,114 of them, 7,857
+  # known to copy nothing, even with 4,056 refreshed on several threads - so the
+  # walk, not the copying, is what a bad frame pays for, and a build that only
+  # copies less will not move it.
+  _stepms=$(grep -aoE "[0-9.]+ in the lists' steps" "$tmp" | awk '{s+=$1; n++} END {if(n) printf "%.1f", s/n; else print 0}' || true)
+  _refrms=$(grep -aoE "refreshes [0-9.]+ in [0-9]+ flushes" "$tmp" | awk '{s+=$2; n++} END {if(n) printf "%.1f", s/n; else print 0}' || true)
+  _share=$(awk -v r="$_refrms" -v t="$_stepms" 'BEGIN {if (t+0 > 0) printf "%.0f", 100 * r / t; else print 0}' || true)
+  case "$_share" in ''|0) ;; *) echo "             refreshes are ${_share}% of the time in the steps (${_refrms} of ${_stepms} ms); the walk, not the copying - THIN, JOIN_PARTS, RELAY_COPY (play --fox) is this path";; esac
   echo "  locks    : ${_locks}"
   echo "  a frame  : preparing ${_pre} ms | copies out ${_cop} ms | copying back ${_bak} ms | on the card ${_crd} ms"
   echo "             of the copying back: ${_cmp}; ${_wait} ms standing in WaitForSingleObject"
