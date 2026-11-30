@@ -51,27 +51,32 @@ for f in "${files[@]}"; do
   # 8. Ours, before tonight's changes, was a mean of 1,133 - their worst case,
   # all run - so this column is the one to read after the frame's own time.
   starve=$(grep -aoE 'written [0-9]+ frames ago' "$t" | awk '{s+=$2; if($2>m)m=$2; n++} END {if(n) printf "%.0f/%d", s/n, m; else printf "-"}')
+  # The command lists' own cost, which is where a frame mostly went on
+  # 2026-11-29 (36.5 ms of 64.4 preparing, 23.2 ms of that refreshing 7,889
+  # steps a frame, 6,694 of them known to copy nothing). A sift or a join
+  # change moves this column and nothing else.
+  refr=$(grep -aoE "refreshes [0-9.]+ in [0-9]+ flushes of [0-9]+, [0-9]+ of them known" "$t" | awk '{r+=$2; gsub(/,/,"",$7); n+=$7; z+=$8} END {if(NR) printf "%.1f/%.0f/%.0f", r/NR, n/NR, z/NR; else printf "-"}')
   cmpms=$(grep -aoE '\([0-9.]+ comparing [0-9]+ MB' "$t" | awk '{gsub("\\(",""); s+=$2; b+=$4} END {if(NR) printf "%.1f/%.0f", s/NR, b/NR; else printf "-"}')
-  numbers+=("$build|$fps|$pre|$cop|$bak|$crd|$waitms|$ref|$size|${draws:-not said}|${starve:-?}|${cmpms:-?}|$(basename "$f" | sed 's/victory-nvidia-play-//;s/\.log//')")
+  numbers+=("$build|$fps|$pre|$cop|$bak|$crd|$waitms|$ref|$size|${draws:-not said}|${refr:-?}|${starve:-?}|${cmpms:-?}|$(basename "$f" | sed 's/victory-nvidia-play-//;s/\.log//')")
   rm -f "$t"
 done
 
 # Print as rows so a narrow terminal stays readable: one measure down, the runs
 # across. The first build name is the older run.
-printf '%-26s' "run (older first)"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[12]}"; done; echo
+printf '%-26s' "run (older first)"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[13]}"; done; echo
 printf '%-26s' "build"; for r in "${numbers[@]}"; do printf '%20s' "${r%%|*}"; done; echo
-labels=(fps preparing copies.out copying.back on.card waiting.of.back refusals draws/frame "tex wait avg/max" "comparing ms/MB")
+labels=(fps preparing copies.out copying.back on.card waiting.of.back refusals draws/frame "refresh ms/steps/nocopy" "tex wait avg/max" "comparing ms/MB")
 # 0-based: build fps preparing copies back card waiting refusals size draws
 # starve comparing name. Counting these by hand is how every row ended up being
 # the row above it once already.
-keys=(1 2 3 4 5 6 7 9 10 11)
+keys=(1 2 3 4 5 6 7 9 10 11 12)
 for i in "${!keys[@]}"; do
   printf '%-26s' "${labels[$i]}"
   for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[${keys[$i]}]}"; done
   echo
 done
 
-for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; echo "  upscaled in ${c[12]}: ${c[8]:-nothing said}"; done
+for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; echo "  upscaled in ${c[13]}: ${c[8]:-nothing said}"; done
 echo
 echo "Only the card's own number should move with resolution or DLSS; copies and"
 echo "copying back move with the copy path. If the two runs are in different parts"
