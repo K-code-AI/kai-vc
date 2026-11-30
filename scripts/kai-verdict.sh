@@ -101,12 +101,23 @@ _cop=$(grep -aoE 'copies [0-9.]+ ms' "$tmp" | awk '{s+=$2; if($2>m)m=$2} END {if
 _bak=$(grep -aoE '[0-9.]+ copying back' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}' || true)
 _crd=$(grep -aoE '[0-9.]+ on the GPU' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}' || true)
 _wait=$(grep -aoE '[0-9.]+ waiting for the card' "$tmp" | awk '{s+=$1} END {if(NR) printf "%.1f", s/NR; else printf "not told"}' || true)
+# The same line says why they wait, and the two reasons want opposite fixes:
+# `N waiting for their memory` is the card being full (tonight's budget, blocks
+# and target-room changes), while `N uploaded whole and waiting to be looked at
+# again` and a large `found uploaded already` since the start is the queue
+# walking slots it has already done - a policy problem, not a memory one. In the
+# 19:32 run 405 of 4,487 due waited for memory and 9,002 were re-examinations,
+# with 1,080,288 slots found uploaded already since the start.
+_mem=$(grep -aoE '[0-9]+ waiting for their memory' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d of them for want of memory (mean %.0f)", m, s/NR; else printf "-"}' || true)
+_re=$(grep -aoE '[0-9]+ uploaded whole and waiting to be looked at again' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d already uploaded, re-examined (mean %.0f)", m, s/NR; else printf "-"}' || true)
+_done=$(grep -aoE 'since the start: [0-9]+ slots found uploaded al[a-z]*' "$tmp" | tail -1 | grep -oE '[0-9]+' || true)
 _starve=$(grep -aoE 'written [0-9]+ frames ago' "$tmp" | awk '{s+=$2; if($2>m)m=$2; n++} END {if(n) printf "mean %.0f, worst %d frames", s/n, m; else printf "not said"}' || true)
 _due=$(grep -aoE '[0-9]+ of them due' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d waiting at once (mean %.0f)", m, s/NR; else printf "-"}' || true)
-_cmp=$(grep -aoE '([0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{gsub("\\(",""); s+=$2; b+=$4} END {if(NR) printf "%.1f ms comparing %.0f MB", s/NR, b/NR; else printf "not told (a build before the comparing was timed)"}' || true)
+_cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END {if(NR) printf "%.1f ms comparing %.0f MB", s/NR, b/NR; else printf "not told (a build before the comparing was timed)"}' || true)
   echo "  a frame  : preparing ${_pre} ms | copies out ${_cop} ms | copying back ${_bak} ms | on the card ${_crd} ms"
   echo "             of the copying back: ${_cmp}; ${_wait} ms standing in WaitForSingleObject"
   echo "  textures : ${_starve}; ${_due}. cool_fox's 8 GB runs: 1,163 frames, then 55, then 8"
+  echo "             ${_mem}; ${_re}${_done:+; ${_done} slots found uploaded already since the start}"
   echo "             (with the card near idle, the time is ours: no resolution or"
   echo "             DLSS change reaches it. Baseline 166bcabc: 51.3 / 27.3 / 17.8 / 3.9)"
 
