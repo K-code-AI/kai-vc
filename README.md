@@ -25,7 +25,7 @@ The driver moved on 2026-11-29, so any baseline from before that is against a di
 
 | | |
 |---|---|
-| `main`, tag `reference/victory-layer-20261130` | the layer we built in **a week** (2026-11-23 to 2026-11-30): crash fixed, 12.3 fps median in a demanding area. Worktree `/Data/Scarlet/kai-vc`, still installed and still what the game is played with. Its launcher `scripts/kai-launch.sh`, its `scripts/kai-verdict.sh` and its 455 files of policy checks are all readable reference |
+| `main`, tag `reference/victory-layer-20261130` | the layer we built in **a week** (2026-11-23 to 2026-11-30): crash fixed, 12.3 fps median in a demanding area. Worktree `/Data/Scarlet/kai-vc`. Its launcher, its verdict script and its 455 files of policy checks are all readable reference |
 | `upstream` trustno1-coder/VIctory-NVIDIA | the base: code, issues, other people's measurements. Active daily |
 | **foxhound** (readmet3xt-lab) | clone at `/Data/Scarlet/sources/foxhound`. Not a replacement for the base — 46 commits of its own and 3,728 behind upstream, and its flagship dispatch-batching commit is a port of one already in the base. What is worth taking is its **host-side batching**, measured on Series S hardware: refresh guards 156 → 60 a frame, guarding 20 ms → 7 ms, publishing 5 ms → 1 ms. Its headline frame rates ride on DLSS frame generation, which our bar does not count |
 | **VIctory-xmem** (lobomfz) | clone at `/Data/Scarlet/sources/VIctory-xmem`. **The closest existing proof of our target architecture, on the same title.** Linux + AMD: a 1,966-line patch to Mesa 26.3.1 (`src/amd/vulkan/radv_um.h`) puts the title's memory in **GTT-domain BOs**, so the GPU's page tables point at system RAM, exported by dma-buf, with `RADV_LAZY_L2_WRITEBACK` to stop per-boundary L2 flushes and `RADV_VUM_AUDIT` to verify no copy went stale. **About 44 fps at 1080p, Series X profile, RT off, as rendered** — no frame generation — on a Ryzen 9 5950X, 32 GB, RX 9070 XT. We cannot copy the route: our driver is closed, which is exactly why the host-pointer import exists. We can copy the discipline — an audit mode for staleness, and a switch per behaviour |
@@ -55,12 +55,10 @@ Full reasoning is in the commit that made each one; `git log` is the record.
   puts the pool under our own `mmap` at the address the title expects, with no privileges. DMA-BUF
   and placed-VRAM-mapping both work here and are not needed for this. Decided by `spike/uma-probe.c`
   and `crates/gpu`'s test, not by argument.
-- **The reference line keeps the owner playing** until this one can boot the title. Never move
-  its launcher or switch its worktree out.
 
 ## What exists
 
-Eight crates, each tested, each with its measurements in `docs/uma.md`:
+Nine crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -69,6 +67,7 @@ Eight crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/watch` | who says a page was written: `scan::Scan` (asynchronous, answered by pagemap, ~300 ns a page) and `Watch` (blocking, event queue, ~20 µs a write); both refuse to start on a machine where they would report wrongly |
 | `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
 | `crates/submit` | submission bookkeeping that costs what changed: writes name themselves, flushes read the list, guard spans merge — measured 0.002–0.003 ms a frame against 0.020 ms for the bare walk the reference shape paid |
+| `crates/win64` | the Microsoft x64 calling convention proven against this compiler in both directions, with hand-written machine code as the other side — and the rule it found: **a panic across a foreign ABI cannot unwind, so no export may ever panic** |
 | `crates/pe` | the title's image read without running it: headers, sections, imports, TLS — **68 DLLs and 587 functions, of which 7 modules and 37 functions are ours to write**, `xmem.dll`'s twelve being the whole unified-memory surface |
 | `crates/xmem` | the twelve functions the title asks `xmem.dll` for, and the ledger behind them — it reports the **title's** memory and never our process's, because a title told it is over budget stops streaming detail in |
 | `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |

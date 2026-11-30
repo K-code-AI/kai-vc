@@ -1,0 +1,9 @@
+[package]
+name = "win64"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The Microsoft x64 calling convention, proven against this compiler."
+
+[dependencies]
+libc.workspace = true
