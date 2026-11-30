@@ -115,6 +115,20 @@ ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
 #       and the run's log contains no sifting of any kind).
 SET_DEFAULTS=(
   VICTORY_CARD_ROOM_FOR_TARGETS_MB=768
+  # Fourteen of this machine's sixteen logical processors make pipelines, where
+  # the default picked ten (two thirds of sixteen, `worker_count`). From the last
+  # run: `pipeline workers workers=10`; the worst frames were 0.3 fps with 457
+  # pipelines being made at the time, and the ten-second windows around them held
+  # 337 to 433 pixel-shader translations apiece. Nothing else was holding them
+  # back - the compile memory gate reported 107,946 MB free and 123,539 MB left
+  # to commit, so it lets every compile start - so the only limit on how many
+  # compiles run at once is the processor count, and in those windows the title
+  # is not drawing anything: it is waiting for exactly these. The workers run
+  # below the title's threads, so raising their number takes priority from
+  # nothing; two processors are left for the title and the presentation. The
+  # `hitches` row of the verdict is the judge. `--set VICTORY_PIPELINE_WORKERS=10`
+  # is the default back.
+  VICTORY_PIPELINE_WORKERS=14
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
   VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
   VICTORY_GUARD_REST=50000
