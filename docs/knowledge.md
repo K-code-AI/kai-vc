@@ -1,0 +1,112 @@
+# What we know
+
+Facts, each with how it was learned. This is the thing a new start is supposed to carry
+instead of rediscovering. Where a number is from someone else it is named; where it is ours
+it says which log. Nothing here is opinion about design — that is `decisions.md`.
+
+## The frame, measured
+
+From the reference line's best long run — `victory-nvidia-play-20261130-123338-352`,
+27 minutes, 87,530 lines, no crash:
+
+| preparing | copies out | copying back | work actually on the card |
+|---|---|---|---|
+| **57.7 ms** | 33.2 ms (max 233.4) | 18.4 ms | **20.5 ms** |
+
+**Median 12.3 fps**, p90 18.6, **zero samples at or above 25**. Per-minute medians 11.5 →
+13.6 → 5.8 → 8.7: the demand is area-dependent, and a 0.3 fps cluster at world load was a
+compile storm, not steady state.
+
+Two conclusions that survive any rewrite:
+
+- **The card is idle most of every frame.** ~110 ms of host work against 20.5 ms of GPU
+  work. The ceiling here is CPU-side, and it is the layer's own code, not the driver below.
+- Inside that host time, the reference line's own breakdown was **refreshes 70% of the
+  command-list step time** (6,150 of them known to copy nothing), **370 lock acquisitions a
+  frame** (worst 1,306), and 217 draws a frame not drawn at all (worst 2,374), of which
+  10,660,780 were ray-tracing hits shaded without a BVH.
+
+## Memory
+
+- **CPU reads of card memory cost 0.02 GB/s over large-BAR, 0.16 GB/s write-combined,
+  25–28 GB/s cached.** (VKtory, measured.) One rule follows: anything the CPU reads must
+  not be in VRAM. Our copies exist *because* the decode and texture-fill paths are CPU
+  readers.
+- **The title's working set is about 11.7 GB** — 4.6 GB of heaps plus a 7.1 GB pool — and it
+  maps nearly all of it into views within 20 s of start (72,567 views / 7.1 GB). (VKtory,
+  same image.)
+- **The card has about 11.2 GB free while the game runs** (`card 11196 MB free of 12227`).
+  The apparent 2 GB shortage in earlier notes was the agent's own process, which is off
+  while the human plays. So the gap is ~0.5 GB, not 4.
+- **D3D12 requires a texture a shader samples to live in a DEFAULT (VRAM) heap.** Everything
+  CPU-visible we could make in the reference line was a *buffer* (`D3D12_HEAP_TYPE_CUSTOM`,
+  `WRITE_COMBINE`/`WRITE_BACK`, `MEMORY_POOL_L0`). **Therefore the 128 GB of RAM cannot be
+  spent on texture capacity through D3D12 at all.** This is why VKtory wrote their own
+  backend, and it is the single most important constraint on the design.
+- Host memory is not free either: the reference line's shared-memory budget read
+  **96,454 MB**, and its residency rule already keeps host copies of textures for 10 minutes
+  when RAM is plentiful, dropping to 5 s below a quarter of RAM and 1 s below 8 GiB.
+- **What we tell the title about memory barely matters in play.** We answer
+  `GlobalMemoryStatusEx` with the title's own limit as the total and our whole process
+  commit as used — so in a long run nothing reads as available — and it asked **0 times in
+  27 minutes**. It asks at boot and near a crash. Do not build a scheme on it.
+
+## The title image
+
+- **It is AMD code.** It executes SSE4a (`c4 e2 79`), which this Intel CPU cannot. Any layer
+  must emulate or replace those sites.
+- **A patch race is a whole class of bug.** The reference line swapped each site for a jump;
+  between the CPU faulting and the handler decoding, another thread could install a
+  different swap, so the handler read a jump, concluded the fault was not its own, and died
+  with `0xC000001D`. **Never decode by re-reading memory: snapshot under the patch lock and
+  decide from the record.** This one crash cost several test sessions (upstream issue 3775,
+  their PR 3599).
+- **A protected section named `@   @.ret`**, not marked executable in the file, is where
+  execution goes wrong. Two distinct sites: `0xC0000005` writing to 0 at `+0x23CF683`, and
+  `0xC000001D` at `+0x5084782`.
+- Load-time cost is dominated by shader/pipeline creation: 298 pipelines being made at once
+  during the world-load stall, and 128 pipelines spent their whole-run wait cap.
+
+## The toolchain and the environment
+
+- **`RLIMIT_NICE` is hard 0 here**, so a process cannot raise any thread's priority. Designs
+  that assume a boosted worker thread are silently wrong. (Upstream measured thread-priority
+  work at ~15 ms a frame on an RTX 5060 under Proton; we could not use any of it.)
+- **GE-Proton 11-15 does not export `GetLogicalProcessorSetInfo`**, so core-ownership code
+  does nothing at all without saying so.
+- **Wine's address space is not the machine's.** Allocations land ~2 MB apart, which made one
+  upstream test (`clzero_loops_far_apart_are_each_replaced`) fail for an environmental
+  reason that looked like a defect.
+- **Tests must hide the Vulkan ICD** (`VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to an empty
+  file) or they touch the real card and pollute whatever the human is doing.
+- **The shader cache is an asset: ~11 GB**, keyed to the translator plus `Cargo.lock`. Every
+  translator change or dependency bump invalidates it and dominates the next run. Never mix
+  a cache wipe with a measurement run. A ramdisk can hold it but must never be its only
+  home — a reboot would take 11 GB of translations with it.
+
+## What demonstrably helped (as ideas, not as code)
+
+From the reference line, each measured on this machine or an upstream's with evidence:
+
+- Splitting submission off the preparing thread; then moving the descriptor-slot writes to
+  the *sending* thread — the line's thread was 37 of a 39 ms frame with the sender idle
+  30 ms, and frames came out ~1.7 ms shorter.
+- Slack in the remap queue: 4 compactions per 100,000 records where the cap alone would
+  allow 12. Their own test printed the arithmetic.
+- Eviction's table walk moved off the submitting thread: 28–79 ms a second on an 8 GB card
+  otherwise.
+- A pipeline library that survives under Wine; bounded wait caps so a draw stops paying for
+  a pipeline that will not be ready.
+- Card windows given back when idle: 49 windows / 316 MB held → 0 MB (upstream, 12 GB card),
+  with submitting-thread time 29.05 → 28.35 ms and copies 3.30 → 1.80 ms.
+
+## What did not, or is unproven
+
+- **VKtory's D3D12-path speedup (14.3 vs 10.8 fps) was attributed by its own author to
+  guards replacing write-watch, not to in-place reads** — one run each, screenshots never
+  compared. Treat the number as unconfirmed.
+- VKtory is **not at 30 fps yet** either, on an RX 9070 XT. We are behind them on the memory
+  model, not on the frame-rate race.
+- Telling the title it has more memory: no evidence of benefit in steady play (see above).
+- Raising RAM ceilings: the reference line's pressure paths were already dormant because RAM
+  was plentiful, so there was nothing there to win.
