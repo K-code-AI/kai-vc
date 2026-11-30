@@ -63,17 +63,33 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## Status and next
 
-Nothing runs yet. **UMA is the priority** — not because it is the biggest number, but because
-it is the decision that constrains everything built under it, and finding out late is how the
-reference line would have got stuck. Read `docs/uma.md`: the console's memory verified, what
-this kernel and driver actually offer (measured today), the three ways to bridge RAM and the
-card, what UMA buys and what it does not, and the spike that decides the architecture.
+**Done, and the architecture question is answered.** The UMA spike ran on this machine and on
+the title's memory rather than in theory (`docs/uma.md` holds all of it, with the numbers):
 
-1. **The UMA spike** — enumerate this driver's extensions and memory types, then alias 1 GB
-   three ways and sample it from a shader by each route. It answers whether we own memory,
-   through which bridge, and therefore what the layer looks like.
-2. **Per-kind memory table** — MB/frame copied to the card, read by the CPU afterwards, read by
-   the card in place, by title memory kind. The number that says how much of the 51.6 ms of
-   copies UMA can actually delete.
-3. **Frame attribution** in every ordinary log: preparing / copies out / copying back / on card.
+- **We can own the memory.** An image bound to our own `mmap` allocation imports on this driver
+  (`VK_EXT_external_memory_host`, system type #3), the card copies through it both ways, and the
+  **texture unit samples it correctly** - 1,048,576 of 1,048,576 texels - at 2.4x the cost of
+  VRAM. Optimal tiling cannot be host-backed, which forces the tiering rather than leaving it
+  optional: hot resources optimal in VRAM, the cold tail linear in the pool.
+- **Watching the pool is affordable.** A write-protect fault on a 2 MB page costs 4 microseconds,
+  1.2% of a frame; the 115 MB/frame the title actually moves is 58 faults, 0.2 ms. At 4 KB pages
+  it would be 70 ms and fatal, so huge pages are a requirement, obtained through a
+  `memfd_create(MFD_HUGETLB)` - the shared route, which is also the one that gives a descriptor
+  for a second view or a device import. `userfaultfd` needs `CAP_SYS_PTRACE` here
+  (`vm.unprivileged_userfaultfd = 0`), which is a reason to take the capability, not to relax the
+  machine.
+- **The copies are not bandwidth-bound.** 115 MB per frame crosses the boundary at an effective
+  1.39 GB/s on a link that does roughly twenty times that, and 890 KB of readback costs 20 ms
+  with none of it attributed to waiting - 45 MB/s. So the win is deleting host work per
+  operation, and a layer that batches wins most of it.
+
+**Next:**
+
+1. **Layout.** How much of a real working set can live linear without a swizzle - the one open
+   cost of the cold tail, measured as sampling rate against texture size and tiling.
+2. **A host design that does not reproduce `preparing`.** It is 62 ms of our own code against 22.6
+   ms on the card, and it is the other half of the 30 fps problem; the batch lesson above applies
+   to it most of all.
+3. **The layer's skeleton** in Rust around the pool, with frame attribution (preparing / copies /
+   copying back / on card) in the ordinary log from the first commit that renders.
 4. **One scene at steady 30 fps, screenshots compared** against the reference build.
