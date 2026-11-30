@@ -6,9 +6,10 @@ machine and nothing else. Started empty on 2026-11-30; no code inherited.
 **The bar: a steady 30 fps as the game renders it — not frame-generated — with Series S visual
 parity.** Performance, not maximum image quality.
 
-Everything else is in two places: **`docs/knowledge.md`** for measured facts, and **the git
-log** for what we did and why. The reasoning belongs in commit messages, so the history is the
-documentation. This file is the only thing a newcomer must read to start.
+Everything else is in three places: **`docs/uma.md`** for the architecture we are trying to
+reach, **`docs/knowledge.md`** for measured facts, and **the git log** for what we did and why.
+The reasoning belongs in commit messages, so the history is the documentation. This file is the
+only thing a newcomer must read to start.
 
 ## The machine
 
@@ -62,11 +63,17 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## Status and next
 
-Nothing runs yet. Next, in order:
+Nothing runs yet. **UMA is the priority** — not because it is the biggest number, but because
+it is the decision that constrains everything built under it, and finding out late is how the
+reference line would have got stuck. Read `docs/uma.md`: the console's memory verified, what
+this kernel and driver actually offer (measured today), the three ways to bridge RAM and the
+card, what UMA buys and what it does not, and the spike that decides the architecture.
 
-1. **Per-kind memory table** — MB/frame copied to the card, read by the CPU afterwards, read by
-   the card in place, by title memory kind. The instrument that says whether unified placement
-   is worth anything when the shortfall is ~0.5 GB rather than 4.
-2. **Placement spike**, whose written answer chooses own-backend or fork-vkd3d.
+1. **The UMA spike** — enumerate this driver's extensions and memory types, then alias 1 GB
+   three ways and sample it from a shader by each route. It answers whether we own memory,
+   through which bridge, and therefore what the layer looks like.
+2. **Per-kind memory table** — MB/frame copied to the card, read by the CPU afterwards, read by
+   the card in place, by title memory kind. The number that says how much of the 51.6 ms of
+   copies UMA can actually delete.
 3. **Frame attribution** in every ordinary log: preparing / copies out / copying back / on card.
 4. **One scene at steady 30 fps, screenshots compared** against the reference build.
