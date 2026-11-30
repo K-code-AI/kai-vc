@@ -46,26 +46,32 @@ for f in "${files[@]}"; do
   # honest proxy is how much work a frame is: a run in a denser area draws more,
   # and that is the difference that swamps most build-to-build deltas.
   draws=$(grep -aoE '[0-9]+ draws/frame' "$t" | awk '{s+=$1; n++} END {if(n) printf "%.0f", s/n; else printf "-"}')
-  numbers+=("$build|$fps|$pre|$cop|$bak|$crd|$waitms|$ref|$size|${draws:-not said}|$(basename "$f" | sed 's/victory-nvidia-play-//;s/\.log//')")
+  # Textures the title asked for and did not get: cool_fox's own measure of a
+  # card too small, where their worst case was 1,163 frames and their fixed one
+  # 8. Ours, before tonight's changes, was a mean of 1,133 - their worst case,
+  # all run - so this column is the one to read after the frame's own time.
+  starve=$(grep -aoE 'written [0-9]+ frames ago' "$t" | awk '{s+=$2; if($2>m)m=$2; n++} END {if(n) printf "%.0f/%d", s/n, m; else printf "-"}')
+  cmpms=$(grep -aoE '\([0-9.]+ comparing [0-9]+ MB' "$t" | awk '{gsub("\\(",""); s+=$2; b+=$4} END {if(NR) printf "%.1f/%.0f", s/NR, b/NR; else printf "-"}')
+  numbers+=("$build|$fps|$pre|$cop|$bak|$crd|$waitms|$ref|$size|${draws:-not said}|${starve:-?}|${cmpms:-?}|$(basename "$f" | sed 's/victory-nvidia-play-//;s/\.log//')")
   rm -f "$t"
 done
 
 # Print as rows so a narrow terminal stays readable: one measure down, the runs
 # across. The first build name is the older run.
-printf '%-26s' "run (older first)"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[10]}"; done; echo
+printf '%-26s' "run (older first)"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[12]}"; done; echo
 printf '%-26s' "build"; for r in "${numbers[@]}"; do printf '%20s' "${r%%|*}"; done; echo
-labels=(fps preparing copies.out copying.back on.card waiting.of.back refusals)
-# 0-based: the fields are build fps preparing copies back card waiting refusals
-# size where name, so the seventh of them is index 7, not 8 - one off and every
-# row is the row above it, which is exactly what this did the first time.
-keys=(1 2 3 4 5 6 7)
+labels=(fps preparing copies.out copying.back on.card waiting.of.back refusals draws/frame "tex wait avg/max" "comparing ms/MB")
+# 0-based: build fps preparing copies back card waiting refusals size draws
+# starve comparing name. Counting these by hand is how every row ended up being
+# the row above it once already.
+keys=(1 2 3 4 5 6 7 9 10 11)
 for i in "${!keys[@]}"; do
   printf '%-26s' "${labels[$i]}"
   for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[${keys[$i]}]}"; done
   echo
 done
-printf '%-26s' "draws/frame"; for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; printf '%20s' "${c[9]:-?}"; done; echo
-for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; echo "  upscaled in ${c[10]}: ${c[8]:-nothing said}"; done
+
+for r in "${numbers[@]}"; do IFS='|' read -ra c <<<"$r"; echo "  upscaled in ${c[12]}: ${c[8]:-nothing said}"; done
 echo
 echo "Only the card's own number should move with resolution or DLSS; copies and"
 echo "copying back move with the copy path. If the two runs are in different parts"
