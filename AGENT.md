@@ -18,3 +18,5 @@
    shortest accurate path to where the project stands, and stale text in them is a defect.
 7. **When the owner says they are testing:** stop, revert anything uncommitted, confirm the
    installed build equals the staged one, confirm nothing of ours is running, and wait.
+8. ** Keep source updated** Periodically pull on the source mentioned in the readme,
+   some of their ideas could be ported over and help us
