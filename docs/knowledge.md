@@ -1,8 +1,8 @@
 # What we know
 
-Facts, each with how it was learned. This is the thing a new start is supposed to carry
-instead of rediscovering. Where a number is from someone else it is named; where it is ours
-it says which log. Nothing here is opinion about design — that is `decisions.md`.
+Facts, each with how it was learned, current as of the commit that touches it last. Where a number
+is another project's it is named; where it is ours it says which log or which tool. Design direction
+is not here — that is `docs/uma.md`, and the reasoning behind any of it is in the git log.
 
 ## The frame, measured
 
@@ -36,8 +36,8 @@ Two conclusions that survive any rewrite:
   maps nearly all of it into views within 20 s of start (72,567 views / 7.1 GB). (VKtory,
   same image.)
 - **The card has about 11.2 GB free while the game runs** (`card 11196 MB free of 12227`).
-  The apparent 2 GB shortage in earlier notes was the agent's own process, which is off
-  while the human plays. So the gap is ~0.5 GB, not 4.
+  The gap is therefore ~0.5 GB. Measurements taken while the agent's own process is awake see about
+  1.6 GB free and are void.
 - **D3D12 requires a texture a shader samples to live in a DEFAULT (VRAM) heap.** Everything
   CPU-visible we could make in the reference line was a *buffer* (`D3D12_HEAP_TYPE_CUSTOM`,
   `WRITE_COMBINE`/`WRITE_BACK`, `MEMORY_POOL_L0`). **Therefore the 128 GB of RAM cannot be

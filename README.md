@@ -56,46 +56,36 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 - **Acquire privileges, do not inherit them**: `setcap cap_sys_nice+ep` on our binary rather
   than hoping the login session handed us `RLIMIT_NICE`. Priority loss is silent — `nice -n -5`
   prints an error and exits 0.
-- **Spike before replacing vkd3d-proton** — one question: can memory we allocate be sampled as
-  a texture? Second `VkDevice` over DMA-BUF, or a patch to vkd3d-proton's allocator.
+- **Our allocation is the pool, imported by host pointer** — `VK_EXT_external_memory_host`, which
+  puts the pool under our own `mmap` at the address the title expects, with no privileges. DMA-BUF
+  and placed-VRAM-mapping both work here and are not needed for this. Decided by `spike/uma-probe.c`
+  and `crates/gpu`'s test, not by argument.
 - **The reference line keeps the owner playing** until this one can boot the title. Never move
   its launcher or switch its worktree out.
 
-## Status and next
+## What exists
 
-**Done, and the architecture question is answered.** The UMA spike ran on this machine and on
-the title's memory rather than in theory (`docs/uma.md` holds all of it, with the numbers):
+Four crates, each tested, each with its measurements in `docs/uma.md`:
 
-- **We can own the memory.** An image bound to our own `mmap` allocation imports on this driver
-  (`VK_EXT_external_memory_host`, system type #3), the card copies through it both ways, and the
-  **texture unit samples it correctly** - 1,048,576 of 1,048,576 texels - at 2.4x the cost of
-  VRAM. Optimal tiling cannot be host-backed, which forces the tiering rather than leaving it
-  optional: hot resources optimal in VRAM, the cold tail linear in the pool.
-- **Watching the pool is affordable.** A write-protect fault on a 2 MB page costs 4 microseconds,
-  1.2% of a frame; the 115 MB/frame the title actually moves is 58 faults, 0.2 ms. At 4 KB pages
-  it would be 70 ms and fatal, so huge pages are a requirement, obtained through a
-  `memfd_create(MFD_HUGETLB)` - the shared route, which is also the one that gives a descriptor
-  for a second view or a device import. `userfaultfd` needs `CAP_SYS_PTRACE` here
-  (`vm.unprivileged_userfaultfd = 0`), which is a reason to take the capability, not to relax the
-  machine.
-- **The copies are not bandwidth-bound.** 115 MB per frame crosses the boundary at an effective
-  1.39 GB/s on a link that does roughly twenty times that, and 890 KB of readback costs 20 ms
-  with none of it attributed to waiting - 45 MB/s. So the win is deleting host work per
-  operation, and a layer that batches wins most of it.
+| | |
+|---|---|
+| `crates/pool` | the pool: `MAP_FIXED_NOREPLACE` reservations at the title's addresses, 2 MB-aligned, anonymous transparent huge pages with no privileges, huge-page promotion reported by the kernel rather than assumed |
+| `crates/gpu` | binds a pool range to the card: import, linear sampled image, and the test that proves it — *RTX 5070: 4096 words, 0 wrong, memory type #3*, the card reading bytes the CPU wrote with no upload between |
+| `crates/watch` | who says a page was written: `scan::Scan` (asynchronous, answered by pagemap, ~300 ns a page) and `Watch` (blocking, event queue, ~20 µs a write); both refuse to start on a machine where they would report wrongly |
+| `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
 
-**Next:**
+The architecture question is answered: **we can own the memory, the card samples our RAM correctly,
+linear tiling is free with no padding, and watching the pool is affordable at 2 MB granularity.**
+What is not answered is the title itself — see `docs/uma.md` for the open list.
 
-1. **Layout - answered.** Linear tiling costs nothing on this driver and the driver's linear pitch
-   has zero padding, so **no swizzle is ever needed**: the CPU writes rows as the title has them.
-   But residency costs 2.4x read in order and **16x read scattered (1.4 GB/s)**, while VRAM does not
-   care which. The tier is therefore drawn by **access pattern first, hotness second** - see the
-   matrix in `docs/uma.md`.
-2. **A host design that does not reproduce `preparing`.** It is 62 ms of our own code against 22.6
-   ms on the card, and it is the other half of the 30 fps problem; the batch lesson above applies
-   to it most of all.
-3. **The layer's skeleton.** `crates/pool` is the pool and the residency rule, tested; `crates/gpu`
-   binds it to the card and the test proves it - *"RTX 5070: 4096 words, 0 wrong, memory type #3"* -
-   the card reading bytes the CPU wrote, with no upload between. Next is what sits above them: the
-   host that answers the title's calls, with frame attribution (preparing / copies / copying back /
-   on card) in the ordinary log from the first commit that renders.
-4. **One scene at steady 30 fps, screenshots compared** against the reference build.
+## Next
+
+1. **The host layer above these four**: answering the title's calls without reproducing `preparing`
+   — 62 ms of our own code against 22.6 ms on the card, and the other half of the 30 fps problem.
+2. **Frame attribution in the ordinary log** from the first commit that renders: prepare, boundary
+   traffic, moves decided, time on the card. A frame that cannot explain itself gets guessed at later.
+3. **Locality and texel counts per resource kind**, measured from real traffic, which is what
+   `resident` is waiting on to stop being a model with assumed inputs.
+4. **VRAM as a cache under pressure** — 12 GB of card against an 11.7 GB working set, with eviction
+   that does not thrash the copies the model argued for.
+5. **One scene at steady 30 fps**, screenshots compared against the reference build.
