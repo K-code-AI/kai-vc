@@ -39,7 +39,14 @@ The driver moved on 2026-11-29, so any baseline from before that is against a di
 3. **One variable per run**, and never mix a cache invalidation with a measurement run.
 4. **Instruments before arguments.** A large change is justified by a measurement built first,
    not by a plausible story.
-5. **When the owner says they are testing:** stop, revert anything uncommitted, confirm the
+5. **Commits are Conventional Commits** - `feat(resident): ...`, imperative, subject within 72
+   characters, body a paragraph on *why* rather than what. `feat`, `fix`, `perf`, `refactor`,
+   `docs`, `test`, `ci`, `build`, `chore`, `revert`, and further types where a project-specific
+   one says it better.
+6. **Docs hold current state.** Superseded beliefs, the story of how a finding replaced an earlier
+   one, and the account of any given round belong in the git log; `README.md` and `docs/` are the
+   shortest accurate path to where the project stands, and stale text in them is a defect.
+7. **When the owner says they are testing:** stop, revert anything uncommitted, confirm the
    installed build equals the staged one, confirm nothing of ours is running, and wait.
 
 ## Decisions in force
@@ -65,7 +72,7 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## What exists
 
-Four crates, each tested, each with its measurements in `docs/uma.md`:
+Five crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -73,6 +80,7 @@ Four crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/gpu` | binds a pool range to the card: import, linear sampled image, and the test that proves it — *RTX 5070: 4096 words, 0 wrong, memory type #3*, the card reading bytes the CPU wrote with no upload between |
 | `crates/watch` | who says a page was written: `scan::Scan` (asynchronous, answered by pagemap, ~300 ns a page) and `Watch` (blocking, event queue, ~20 µs a write); both refuse to start on a machine where they would report wrongly |
 | `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
+| `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |
 
 The architecture question is answered: **we can own the memory, the card samples our RAM correctly,
 linear tiling is free with no padding, and watching the pool is affordable at 2 MB granularity.**
@@ -80,8 +88,9 @@ What is not answered is the title itself — see `docs/uma.md` for the open list
 
 ## Next
 
-1. **The host layer above these four**: answering the title's calls without reproducing `preparing`
-   — 62 ms of our own code against 22.6 ms on the card, and the other half of the 30 fps problem.
+1. **Answering the title's calls.** `crates/host` is the frame and its accounting; what is missing
+   is the surface the title actually calls, and the rule it must obey is the one the frame line
+   enforces — 62 ms of `preparing` is the thing being avoided, not matched.
 2. **Frame attribution in the ordinary log** from the first commit that renders: prepare, boundary
    traffic, moves decided, time on the card. A frame that cannot explain itself gets guessed at later.
 3. **Locality and texel counts per resource kind**, measured from real traffic, which is what

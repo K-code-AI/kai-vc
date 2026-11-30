@@ -1,0 +1,11 @@
+[package]
+name = "host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The frame: pool, watch and residency in one place, with the host's own cost printed."
+
+[dependencies]
+pool = { path = "../pool" }
+resident = { path = "../resident" }
+watch = { path = "../watch" }
