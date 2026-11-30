@@ -14468,6 +14468,16 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // Which title pipelines the drops belong to, since the start. The
+            // count above has said about a thousand a frame for the whole of a
+            // run while its parenthetical said none of them were waiting for a
+            // pipeline to be made, which rules out the pipeline workers and
+            // leaves a translation gap or a library policy - and the two are
+            // fixed in different places, so the names go next to the number.
+            let dropped_by = crate::draw::drop_ids();
+            if !dropped_by.is_empty() {
+                tracing::info!("the drops' own pipelines, since the start: {dropped_by}");
+            }
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(

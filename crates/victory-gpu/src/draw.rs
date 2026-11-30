@@ -1543,6 +1543,67 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
 
+/// The title pipelines whose draws were dropped, and how many drops each is
+/// worth: eight slots, claimed on first sight, counted after.
+///
+/// The count of drops on its own was not enough to act on. On 2026-11-29 the
+/// run dropped about a thousand draws and dispatches a frame, and the frame
+/// line's parenthetical - "0 being made" - said they were not waiting for a
+/// pipeline in flight, so the reason was not the pipeline workers at all and
+/// nothing in the release log said which pipelines were missing or that they
+/// were the same few over and over rather than a thousand different ones. That
+/// difference decides whether this is a translation gap to fix or a library
+/// policy to argue with, and it was only knowable with the diagnostics build,
+/// which the user would have had to run to find out. Eight slots cost eight
+/// atomic loads on a path already dropping, and name the pipelines in the log
+/// the run produces anyway.
+///
+/// A zero id means the slot is free, so a genuine zero is filed under one.
+static DROP_IDS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static DROP_TALLY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Drops beyond the eight pipelines worth naming.
+static DROP_OTHER: AtomicU64 = AtomicU64::new(0);
+
+/// Files one dropped draw under the title pipeline it was asked of.
+fn note_drop_id(id: u64) {
+    let id = id.max(1);
+    for slot in DROP_IDS.iter().zip(DROP_TALLY.iter()) {
+        let (seen, count) = slot;
+        let now = seen.load(Ordering::Relaxed);
+        if now == id {
+            count.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if now == 0 && seen.compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            count.store(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    DROP_OTHER.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The pipelines dropped since the start, most first, for the frame line: at
+/// most eight, because the point is which few to go and look at, not a census.
+pub(crate) fn drop_ids() -> String {
+    let mut named: Vec<(u64, u64)> = DROP_IDS
+        .iter()
+        .zip(DROP_TALLY.iter())
+        .map(|(id, count)| (id.load(Ordering::Relaxed), count.load(Ordering::Relaxed)))
+        .filter(|(id, _)| *id != 0)
+        .collect();
+    named.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let mut said: Vec<String> = named
+        .iter()
+        .take(8)
+        .map(|(id, count)| format!("{id:#x} {count}"))
+        .collect();
+    let other = DROP_OTHER.load(Ordering::Relaxed);
+    if other > 0 {
+        said.push(format!("{} others", other));
+    }
+    said.join(", ")
+}
+
 static TABLE_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
 
 /// Direct and indirect bind calls dropped because a fresh descriptor table
@@ -4710,6 +4771,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_drop_id(self.pipeline as u64);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4726,6 +4788,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_drop_id(self.pipeline as u64);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5457,6 +5520,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_drop_id(self.pipeline as u64);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6128,6 +6192,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_drop_id(self.pipeline as u64);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6312,6 +6377,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_drop_id(self.pipeline as u64);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
