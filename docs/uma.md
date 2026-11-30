@@ -155,8 +155,47 @@ spike ships with a control that exercises the same path through the ordinary mec
 the alternative is discovering your own harness is broken by concluding the hardware cannot do
 something.
 
-Still unproven: what a protection fault costs at pool scale, which decides whether write-watch is
-affordable, and how much of a real working set can live linear without a swizzle.
+## Fault economics, measured 2026-11-30 11:20
+
+`spike/uma-faults.c`. A frame at 30 fps is 33.3 ms, so the column worth reading is the last one.
+
+| mechanism | granularity | ns per fault | share of a frame |
+|---|---|---|---|
+| `SIGSEGV` handler, resolves with `mprotect` | 4 KB | **2,295** | 6.9% |
+| `userfaultfd` MISSING | 4 KB | 4,221 | 12.7% |
+| `userfaultfd` WRITE-PROTECT | 4 KB | 2,397 | 7.2% |
+| `userfaultfd` WRITE-PROTECT | **2 MB** | **4,011** | **1.2%** |
+| `userfaultfd` MISSING | 2 MB | 164,497 | 494% — copy-bound, and that is the point |
+
+**Write-watch at 2 MB granularity costs 4 microseconds — 1.2% of a frame.** That is affordable:
+a fault that says "this 2 MB region was written" is cheap enough to take whenever it happens,
+while a fault that *carries* 2 MB of copying (164 µs) is not something to take lightly. The two
+columns that matter are therefore granularity and what the resolver does, not the mechanism.
+
+At 4 KB pages a 10 GB pool is 2,621,440 faults — eleven seconds of fault time, and fifteen
+faults already eat a frame. At 2 MB pages the same pool is 5,120 faults. **Huge pages are not an
+optimisation here; they are what makes the scheme possible at all.**
+
+Four things the machine told us that the plan had assumed:
+
+- **`userfaultfd` is refused to unprivileged processes** — `vm.unprivileged_userfaultfd = 0`. As
+  root it works. The kernel also allows it for a caller holding **`CAP_SYS_PTRACE`**, so the layer
+  takes that capability with `setcap` and leaves the sysctl at the hardened default rather than
+  turning a security setting off for the whole machine.
+- **`MAP_SHARED | MAP_HUGETLB | MAP_ANONYMOUS` is refused with EINVAL.** Aliasing needs shared, so
+  the huge pool must come from `memfd_create` with `MFD_HUGETLB` — which is also the route that
+  hands out a descriptor for a second view, or for a device import. Verified working.
+- **The huge pool has to be reserved** (`vm.nr_hugepages`) before anything asks for it; with 512
+  pages reserved, requests of 8 MB, 128 MB, 256 MB and 512 MB all succeeded, so the earlier
+  refusal in the spike was my flag combination and not the kernel.
+- **Aliasing works exactly as the pool needs**: one memfd mapped `MAP_SHARED` at two addresses
+  chosen with `MAP_FIXED`, writes through either visible at the other, 21.9 GB/s read and 16.1
+  GB/s copy between views once populated. Measured cold it first read 3 GB/s, which was the cost
+  of faulting pages in, not of moving bytes — the kind of number that invites a wrong conclusion
+  if it is not labelled.
+
+The remaining unknown is not faulting but **layout**: how much of a real working set can live
+linear without a swizzle. That needs the per-kind memory table, which is the next instrument.
 
 ## What UMA buys, stated honestly
 
