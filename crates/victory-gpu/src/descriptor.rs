@@ -1965,6 +1965,11 @@ pub(crate) fn make_waiting() {
 // Slot eviction (`VICTORY_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 
+#[cfg(any(windows, test))]
+fn record_eviction_slot(ok: bool, indexed: bool, trusted: bool) -> bool {
+    ok || (indexed && trusted)
+}
+
 /// For `crate::resource::slot_evict`: of the host textures `raws` (raw
 /// pointer to title texture), those shown only by title slots a draw makes
 /// again by itself (`HostHeap::slots_showing`), with those slots as (heap,
@@ -1994,6 +1999,7 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    let trusted = crate::sampled::evict_on();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2009,7 +2015,9 @@ pub(crate) fn evictable_slots(
                 if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
                     sampled.insert(raw);
                 }
-                if ok || indexed {
+                // An indexed-only slot still blocks the texture below. Without trusted
+                // marks, the final filter drops any vector built for that texture.
+                if record_eviction_slot(ok, indexed, trusted) {
                     by_texture.entry(raw).or_default().push((at, index, indexed));
                 }
                 if !ok {
@@ -2027,7 +2035,6 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });
@@ -2750,6 +2757,32 @@ mod safety_tests {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn pruning_untrusted_indexed_slots_preserves_retained_slots() {
+        let cases: Vec<_> = [(true, false), (false, true), (false, false)].into_iter()
+            .flat_map(|(ok, indexed)| (0..4).map(move |flags| (ok, indexed, flags & 1 != 0, flags & 2 != 0)))
+            .collect();
+        for mask in 0..(1 << cases.len()) {
+            // Slot roles, recent table use, and recent sampling for one raw texture.
+            let rows: Vec<_> = cases.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).collect();
+            let blocked = rows.iter().any(|(_, (ok, ..))| !ok);
+            let other = rows.iter().any(|(_, (ok, indexed, ..))| !ok && !indexed);
+            let seen = rows.iter().any(|(_, (_, _, lately, _))| *lately);
+            let sampled = rows.iter().any(|(_, (_, _, _, marked))| *marked);
+            for trusted in [false, true] {
+                let stock: Vec<_> = rows.iter().filter(|(_, (ok, indexed, ..))| *ok || *indexed).collect();
+                let pruned: Vec<_> = rows.iter()
+                    .filter(|(_, (ok, indexed, ..))| record_eviction_slot(*ok, *indexed, trusted))
+                    .collect();
+                if !seen && (!blocked || trusted && !other && !sampled) {
+                    assert_eq!(pruned, stock, "{rows:?}, trusted={trusted}");
+                }
+            }
+        }
+        assert!(!record_eviction_slot(false, true, false));
+        assert!(record_eviction_slot(false, true, true));
+    }
 
     #[test]
     fn single_range_dispatch_preserves_complete_descriptor_bytes() {
