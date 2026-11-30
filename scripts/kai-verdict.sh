@@ -143,6 +143,16 @@ if [ -s "$tmp.fps" ]; then
       pmed=$(sed -n "$(( (pn + 1) / 2 ))p" "$tmp.prevfps")
       d=$(awk -v a="$med" -v b="$pmed" 'BEGIN { if (b > 0) printf "%+.0f%%", (a - b) * 100 / b; else print "?" }')
       echo "  versus   : the run before ($(basename "$prev")) median $pmed fps over $pn samples - this one is $d"
+      # Name the build the comparison is against, because a delta between two runs
+      # of two different builds is the sum of everything between them and not the
+      # effect of one change - which is exactly the claim someone will make of this
+      # number unless the row says otherwise. Same stamp means the same code and a
+      # delta worth believing; different stamps mean a trend, not a measurement.
+    pran=$(grep -m1 -aoE 'commit=[0-9a-f]+(-dirty)?' "$tmp.prev" | sed 's/commit=//' || true)
+    if [ -n "$ran" ]; then
+      echo "             against $(basename "$prev" | sed 's/victory-nvidia-play-//; s/\.log//') build ${pran:-?} this one is ${ran#commit=}"
+    fi
+
     else
       echo "  versus   : no earlier run with enough samples to take a median from"
     fi
