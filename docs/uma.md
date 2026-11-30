@@ -272,6 +272,33 @@ carrying: the link is not short of bandwidth, true, but **our unified memory is 
 space, not in access speed** - the console's GPU reads its own RAM without that cliff. A design
 that treats the pool as if it were VRAM will find the 16x on the first random-access texture.
 
+## Huge pages come free, and they do not fix the scattered case
+
+`shmem_enabled` is `never` on this machine, so a shared `memfd` pool would get no transparent huge
+pages, and `MAP_HUGETLB` needs `vm.nr_hugepages` reserved by root. That looked like a privilege
+problem for the pool's backing until it was tested the other way: an **anonymous mapping, 2 MB
+aligned, with `madvise(MADV_HUGEPAGE)`** - no root, no sysctl, no capability - and the kernel's own
+`AnonHugePages` reported **16,384 kB of a 16 MB sample, all of it promoted**. The card imports that
+mapping through `VK_EXT_external_memory_host` and samples it correctly, every texel.
+
+So the pool's backing needs no privileges: anonymous THP at the title's addresses, imported by host
+pointer. Aliasing - the second view of the same memory - is the one thing that would want a shared
+file and therefore 4 KB pages or a reserved pool, and **the design does not need it**: the import
+takes the very address we mapped, so one mapping serves the CPU and the card.
+
+What huge pages do and do not buy, at 16 MB with promotion confirmed:
+
+| | plain 4 KB | THP 2 MB | change |
+|---|---|---|---|
+| sampled in order | 2,147 Mtexel/s | 2,361 | **+10%** |
+| sampled scattered | 328 | 335 | +2%, noise |
+
+**Two megabyte pages do not rescue scattered sampling, so the 16x is not TLB misses** - it is the
+access pattern itself, one cache line fetched from RAM per texel, which the texture cache absorbs
+in VRAM and cannot absorb across the host bridge. Huge pages still matter, but for the reason the
+fault measurements gave: 512x fewer faults to watch, 4 microseconds apiece instead of a storm. The
+sampling cliff is answered by tiering on access pattern, and by nothing else.
+
 ## What UMA buys, stated honestly
 
 The reference run: **copies out 33.2 ms + copying back 18.4 ms = 51.6 ms**, against

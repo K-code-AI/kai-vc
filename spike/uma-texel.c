@@ -27,6 +27,8 @@
 #include <string.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <errno.h>
+#include <stdint.h>
 
 #define ROUNDS 200
 
@@ -92,7 +94,8 @@ alloc(VkDeviceSize size, uint32_t bits, int want_host)
 int
 main(int argc, char **argv)
 {
-	int host = argc > 1 && !strcmp(argv[1], "host");
+	int host = argc > 1 && (!strcmp(argv[1], "host") || !strcmp(argv[1], "hostthp"));
+	int thp = argc > 1 && !strcmp(argv[1], "hostthp");
 	int optimal = argc > 2 && !strcmp(argv[2], "optimal");
 	size_t mb = argc > 3 ? (size_t) strtoul(argv[3], NULL, 10) : 4;
 	if (mb == 0 || (mb & (mb - 1)) != 0)
@@ -191,16 +194,24 @@ main(int argc, char **argv)
 	if (req.size > pool_bytes)
 		pool_bytes = req.size;
 	pool_bytes = (pool_bytes + 0x1FFFFF) & ~(size_t) 0x1FFFFF;
-	void *pool = mmap(NULL, pool_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
-		0);
-	if (pool == MAP_FAILED) {
+	/* Two MB aligned when huge pages are wanted, because madvise only promotes whole pages that
+	 * lie wholly inside the range. */
+	size_t map_bytes = thp ? pool_bytes + (2u << 20) : pool_bytes;
+	char *raw = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (raw == MAP_FAILED) {
 		printf("mmap %zu MB refused\n", pool_bytes >> 20);
 		return 1;
+	}
+	char *pool = raw;
+	if (thp) {
+		pool = (char *) (((uintptr_t) raw + (2u << 20) - 1) & ~(uintptr_t) ((2u << 20) - 1));
+		if (madvise(pool, pool_bytes, MADV_HUGEPAGE) != 0)
+			printf("MADV_HUGEPAGE refused: %s\n", strerror(errno));
 	}
 	uint32_t *packed = (uint32_t *) pool;
 	for (size_t i = 0; i < BYTES / 4; i++)
 		packed[i] = pattern_word(i);
-	printf("pool: %zu MB mapped\n", pool_bytes >> 20);
+	printf("pool: %zu MB mapped%s\n", pool_bytes >> 20, thp ? " with MADV_HUGEPAGE" : "");
 
 	VkDeviceMemory mem;
 	if (host) {
@@ -238,6 +249,20 @@ main(int argc, char **argv)
 		printf("texture memory: device-local\n");
 	}
 	fail("vkBindImageMemory", vkBindImageMemory(device, img, mem, 0));
+
+	if (thp) { /* the kernel's own count, not our assumption about promotion */
+		FILE *sm = fopen("/proc/self/smaps_rollup", "r");
+		char line[256];
+		while (sm && fgets(line, sizeof line, sm))
+			if (!strncmp(line, "AnonHugePages:", 14)) {
+				printf("kernel: %s", line);
+				if (!strncmp(line + 14, "0", 1))
+					printf("  -> no promotion: this sample runs on 4 KB pages\n");
+				break;
+		}
+		if (sm)
+			fclose(sm);
+	}
 
 	VkCommandPool cp;
 	VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
