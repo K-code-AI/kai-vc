@@ -551,12 +551,12 @@ pub(crate) fn bench_pipelines(
     mut keep: impl FnMut(&HostPipeline) -> bool,
 ) -> Vec<crate::object::This> {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| {
+    let _ = walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
     });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return Vec::new() };
     let mut entries = Vec::new();
-    walk_pipelines(dir, |_, bytes| {
+    let _ = walk_pipelines(dir, |_, bytes| {
         let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
         if keys.contains(&key) {
             entries.push(bytes.to_vec());
@@ -576,7 +576,18 @@ pub(crate) fn bench_pipelines(
         }
         let Some((shaders, g)) = parse(&entry, &mut read) else { continue };
         let mut out = std::ptr::null();
-        let hr = super::hand_out(shaders, g, &super::PIPELINE_IIDS[0], &mut out);
+        // (As the production call hands it out: the graphics state, and no
+        // loose trace - the parameters are `cfg(windows)`, so they are named
+        // here the way `pipeline.rs` names them.)
+        let hr = super::hand_out(
+            shaders,
+            #[cfg(windows)]
+            g,
+            #[cfg(windows)]
+            None,
+            &super::PIPELINE_IIDS[0],
+            &mut out,
+        );
         if hr != crate::object::S_OK || out.is_null() {
             continue;
         }

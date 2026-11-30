@@ -8805,14 +8805,44 @@ void main() {
         let base = (REMAP_LIMIT as u64 + 1) * 0x2000;
         let mut evicted_prev = history.evicted;
         let started = std::time::Instant::now();
+        // `remap_slack` (pull request 3650) lets the history grow past the limit
+        // by half again before anything is dropped, which is the whole point of
+        // it - the compaction is then done once in `slack` records instead of in
+        // every one - so a record is not expected to evict while there is room.
+        // What is expected, and what this is about, is that it evicts once the
+        // room is gone, and that the storm does not bring back the sort per
+        // record. Absorbed records are counted, not asserted away.
+        let slack = remap_slack(REMAP_LIMIT);
+        let evicted_start = history.evicted;
+        let mut overflowed = 0usize;
         for i in 0..100_000u64 {
             let start = base + i * 0x2000;
-            assert!(history.record(start, start + 0x1000, REMAP_LIMIT));
+            if history.record(start, start + 0x1000, REMAP_LIMIT) {
+                overflowed += 1;
+            }
             assert!(history.evicted >= evicted_prev, "evicted sequence must be monotonic");
             evicted_prev = history.evicted;
         }
         let elapsed = started.elapsed();
-        assert_eq!(history.ranges.len(), REMAP_LIMIT);
+        assert!(
+            history.ranges.len() <= REMAP_LIMIT + slack,
+            "the history grew past its limit and its slack: {} against {} + {}",
+            history.ranges.len(),
+            REMAP_LIMIT,
+            slack
+        );
+        // What must hold, and can be counted rather than guessed at: the history
+        // holds at most `REMAP_LIMIT + slack`, so of the 100,000 records pushed on
+        // top of the 32,768 already in it, at least 100,000 - slack must have left.
+        // Which of them answer `true` is the slack's own business - it absorbs a
+        // slice before dropping anything, and that is the change that made the
+        // compaction once-per-slice - but the storm cannot be swallowed.
+        assert!(
+            history.evicted - evicted_start >= 100_000 - slack as u64,
+            "the storm offered 100,000 records and only {} left the history",
+            history.evicted - evicted_start
+        );
+        assert!(overflowed > 0, "nothing at all reported an overflow over 100,000 records");
         // Without cooldown backoff this ran ~100,000 O(N log N) compactions;
         // geometric backoff bounds it to O(log N + M / (N/2)).
         assert!(
@@ -8945,7 +8975,14 @@ void main() {
         let snapshots = reader.join().expect("reader thread must not panic");
         let total_ms = total_started.elapsed().as_secs_f64() * 1000.0;
         let q = queue.lock().unwrap();
-        assert_eq!(q.ranges.len(), REMAP_LIMIT);
+        // (Held to its limit and the slack `remap_slack` grants it, not to the
+        // limit alone: growing past the limit before dropping anything is what
+        // makes the compaction once-per-slice rather than once-per-record.)
+        assert!(
+            q.ranges.len() <= REMAP_LIMIT + remap_slack(REMAP_LIMIT),
+            "the history grew past its limit and its slack: {}",
+            q.ranges.len()
+        );
         assert!(q.evicted > 0);
         // 4 threads * 25,000 disjoint records = 100,000 records with periodic snapshots.
         // Each snapshot resets cooldown so a fresh burst can compact; geometric doubling
