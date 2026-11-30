@@ -85,6 +85,14 @@ ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
 #       such as exposure, came back stale (upstream's run xd-wcnoback, and the
 #       comment on wc_no_back_min), while most of the saving is in a few ranges
 #       of hundreds of MB.
+#   TEXTURE_BLOCK_MB=16          textures are placed in blocks of this size, and
+#       64 MiB - the layer's own default - leaves a third of a full pool in
+#       pieces no texture fits: cool_fox measured 0.95-1.32 GB of 3.1-3.4 GB
+#       stranded that way, and frames of 93 and 101 ms against 111 and 280 once
+#       the blocks were 16 MiB. Our own run carried 10,801 textures due at once
+#       and a mean of 288 waiting for want of memory, and it was a 64 MiB run.
+#       It used to be asked for only while the card was tight, which left every
+#       free-card run - the runs we have - on the size that strands the memory.
 #   QUEUE_HOST_TEXTURES=0        the texture queue's own documented crowding:
 #       a view the host renders into is queued every frame, the pass takes it
 #       and finds nothing to bring up to date - it neither makes nor uploads
@@ -112,6 +120,7 @@ SET_DEFAULTS=(
   VICTORY_GUARD_REST=50000
   VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
   VICTORY_QUEUE_HOST_TEXTURES=0
+  VICTORY_TEXTURE_BLOCK_MB=16
   VICTORY_FRONT_SIFT=1 VICTORY_FLUSH_SIFT=1
 )
 # Their whole set, for `--fox`: the rest of what they run, including the ones
@@ -160,13 +169,11 @@ card_note() {
   fi
   local want=$((free - 512)); [ "$want" -lt 2048 ] && want=2048
   CARD_BUDGET=$want
-  # Blocks of 16 MiB rather than 64 while the card is tight: a block goes back
-  # only when nothing of it is in use, so on a card that is full the pieces that
-  # are left over hold whole 64 MiB blocks hostage. cool_fox measured a third of
-  # the blocks standing free in pieces (0.95-1.32 of 3.1-3.4 GB) with 64 MiB
-  # blocks, and the cell's frame 93 and 101 ms with 16 MiB instead of 111 and
-  # 280. It costs more committed resources, which is why it is not the default.
-  CARD_BLOCK=16
+  # The block size asked for above (16 MiB rather than the layer's 64) is a
+  # standing default now, not something only a full card gets: the reasoning -
+  # a block returns only when nothing of it is in use, so leftover pieces hold
+  # whole blocks hostage - holds on a card that is merely busy, and every run of
+  # ours so far, tight or not, measured the starvation it leads to.
   say "card       : only ${free} MB free of ${total} (something else holds ${used} MB)."
   say "             planning with ${want} MB (VICTORY_VRAM_BUDGET_MB) instead of the whole card."
   say "             The last run wanted 8,954 MB: if a program is holding the card, close it,"
@@ -435,11 +442,10 @@ fi
 
 # The switches, added last so they are the last word - and a name the caller set
 # with their own `--set` is left to the caller, whoever that is.
-CARD_FREE=""; CARD_BUDGET=""; CARD_BLOCK=""
+CARD_FREE=""; CARD_BUDGET=""
 card_note
 fox=("${SET_DEFAULTS[@]}")
 [ -n "$CARD_BUDGET" ] && fox+=("VICTORY_VRAM_BUDGET_MB=$CARD_BUDGET")
-[ -n "$CARD_BLOCK" ] && fox+=("VICTORY_TEXTURE_BLOCK_MB=$CARD_BLOCK")
 [ -n "${FOX:-}" ] && fox+=("${SET_FOX[@]}")
 for pair in "${fox[@]}"; do
   name=${pair%%=*}; taken=0
