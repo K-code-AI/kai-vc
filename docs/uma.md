@@ -120,6 +120,37 @@ that pagemap actually shows the protection bit on a page it just armed, and that
 genuinely asynchronous by writing a byte under a deadline, because `UFFDIO_API` answers with the
 features the kernel *offers* regardless of what was asked.
 
+## What the pool removes, per kind
+
+`spike/kind-budget.py` computes it from the busy window of the reference run - 263 frames under
+20 fps, median 11.9 - and the rates above. The play log those per-kind figures came from is no longer
+on disk, so the inputs are the recorded ones; re-deriving them needs one fresh play session, and the
+script names every assumption so a measurement can replace one without re-reading it.
+
+| kind | reference | our cost | why |
+|---|---|---|---|
+| copies out | 35.6 ms, 60.3 MB | **0.37 ms** | 45 MB sampled where it lies; 15 MB copied once a second, not once a frame |
+| textures | 4.7 ms, 54.4 MB | **0.33 ms** | 41 MB in place, 14 MB refreshed on write |
+| copying back | 20.1 ms, 0.89 MB | **2.5 ms** | not deleted - batched, assumed 8 operations to one wait |
+| | **60.4 ms** | **3.2 ms** | boundary traffic 115.5 MB/frame → 28.7 MB |
+
+The frame's submitting thread then has `preparing` 62.3 ms plus 3.2 ms of boundary work instead of
+122.7 ms: **15.3 fps, with the card's 22.6 ms overlapping the host's.** So the pool does what it was
+built for - it removes 95% of the boundary work - and **`preparing` becomes 95% of what is left.**
+That is the arithmetic behind the standing claim that 30 fps needs both halves, stated as a share
+rather than a hunch.
+
+Two things the table makes sharp rather than debatable:
+
+- **The remaining cost is dominated by an assumption, not a measurement.** Readback batching is 2.5
+  of the 3.2 ms. If the title's readbacks batch 20 deep rather than 8, this falls to about 1 ms; if
+  they cannot batch, it stays near 20 ms and the pool's win is capped. The number to go and get is
+  the count of readback operations per frame, which the reference log's own fields carry.
+- **Promotion only pays when writes are rare, exactly as the cost model insists.** At 25% promoted,
+  a refresh every 30 frames costs 3.2 ms a frame; the same promotion with those resources rewritten
+  *every* frame costs 23.2 ms, and at 50% promoted 43.8 ms. The budget table and `crates/resident`
+  agree from opposite directions: the danger is not copying, it is copying something that changed.
+
 ## Limits, stated honestly
 
 - **Our unified memory is unified in address space, not in access speed.** The console's GPU reads its

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""What each kind of boundary traffic becomes under the pool design, and what the frame costs.
+
+    python3 spike/kind-budget.py
+
+The reference layer's 27-minute play log is no longer on disk - the derived per-kind table is in
+`docs/knowledge.md`, and re-deriving it needs a fresh play session. That is enough to work with: the
+question this answers is not "what did the log say" (it did, once, and `kind-table.py` parsed it) but
+"given those figures and the rates we measured on this driver, what does the frame become". Every
+input below is tagged where it came from, and every assumption is a named constant rather than a
+number buried in an expression, so a later measurement can replace one without re-reading the script.
+
+Three kinds of traffic, from the busy window of that run (263 frames under 20 fps, median 11.9):
+
+  copies out      35.6 ms  60.3 MB   CPU-written data pushed to the card
+  textures         4.7 ms  54.4 MB   texture uploads
+  copying back    20.1 ms   0.89 MB   readback, 45 MB/s, none of it waiting on the card
+
+and two that are not boundary traffic but decide the frame anyway:
+
+  preparing       62.3 ms             host code, ours to fix separately
+  on the card     22.6 ms             the only part that is not waste
+
+These categories overlap - they are per-thread times, and the log says so itself - so they are not
+summed here as if they were a timeline. What is added up is the *submitting thread's* serial work,
+which is the thing the 30 fps target is actually against.
+"""
+
+# --- measured on this machine, docs/uma.md -------------------------------------------------------
+SAMPLE_MTEXEL_S = {"pool_coherent": 2240.0, "pool_scattered": 340.0, "vram": 5500.0}
+BOUNDARY_GB_S = 1.39          # the rate the reference actually achieved, overhead-bound
+PAGE_SCAN_US = 0.308          # ask the kernel whether one 2 MB page was written
+HUGE_MB = 2
+
+# --- measured from the reference run, docs/knowledge.md ------------------------------------------
+KINDS = [
+    # name,            ms/frame, MB/frame, what the pool design does with it
+    ("copies out",      35.6,   60.3,  "lives in the pool, sampled where it lies"),
+    ("textures",         4.7,   54.4,  "lives in the pool unless the model promotes it"),
+    ("copying back",    20.1,    0.89, "still needed; batched, not deleted"),
+]
+PREPARING_MS = 62.3
+CARD_MS = 22.6
+
+# --- assumptions, each one a knob a measurement can turn -----------------------------------------
+PROMOTED = 0.25       # share of sampled bytes the card reads scattered enough to earn VRAM
+WRITE_PERIOD = 30.0   # frames between CPU writes to a promoted resource (1 second at 30 fps)
+READBACK_BATCH = 8.0  # how many of the reference's readback operations one wait covers
+BYTES_PER_TEXEL = 4.0 # RGBA8; the real number comes from the format the host will pass
+
+
+def copy_ms(mb):
+    return mb * 1e6 / (BOUNDARY_GB_S * 1e9) * 1000.0
+
+
+def scan_ms(mb):
+    """Milliseconds to ask about a resource of this size. One call per 2 MB page, at 308 ns.
+    Written in the same unit as everything else in this file on purpose: the first version returned
+    microseconds and had them added to a millisecond total, which inflated a 7 microsecond cost into
+    a 7 millisecond one and made the pool look forty times worse than it is."""
+    return (mb / HUGE_MB) * PAGE_SCAN_US / 1000.0
+
+
+def main():
+    print("per kind, from the busy window of the reference run, against what the pool spends")
+    print(f"{'kind':<14} {'ref ms':>8} {'MB/fr':>7}   our route")
+    print("-" * 78)
+    host_ms = 0.0
+    for name, ms, mb, route in KINDS:
+        if name == "copying back":
+            ours = ms / READBACK_BATCH
+            note = f"{ours:.1f} ms batched ({READBACK_BATCH:.0f} ops to a wait)"
+        else:
+            resident = mb * (1.0 - PROMOTED)
+            promoted = mb * PROMOTED
+            # A pool-resident resource costs a scan of the ranges the frame touched and no copy at
+            # all. A promoted one pays its copy once per write period, not once per frame.
+            ours = scan_ms(resident) + copy_ms(promoted) / WRITE_PERIOD
+            note = (f"{ours:.3f} ms  ({resident:.0f} MB sampled in place, "
+                    f"{promoted:.0f} MB copied every {WRITE_PERIOD:.0f} frames)")
+        host_ms += ours
+        print(f"{name:<14} {ms:>8.1f} {mb:>7.1f}   {note}")
+
+    boundary_after = sum(mb * PROMOTED for n, _, mb, _ in KINDS if n != "copying back")
+    print("-" * 78)
+    print(f"boundary traffic: 115.5 MB/frame before, {boundary_after:.1f} MB/frame after "
+          f"({PROMOTED:.0%} promoted, refreshed every {WRITE_PERIOD:.0f} frames)")
+    print(f"host work on these kinds: {60.4:.1f} ms before, {host_ms:.2f} ms after")
+
+    # The frame, as the submitting thread sees it. preparing is untouched here on purpose: it is a
+    # separate piece of work with its own 62 ms, and pretending the pool fixes it would be the kind
+    # of arithmetic that gets a project into trouble.
+    print()
+    print("the frame, submitting thread's serial work:")
+    for label, value in (("preparing", PREPARING_MS), ("boundary kinds after", host_ms),
+                         ("card", CARD_MS)):
+        print(f"  {label:<22} {value:>7.1f} ms")
+    serial = PREPARING_MS + host_ms
+    print(f"  {'host total after pool':<22} {serial:>7.1f} ms   against {PREPARING_MS + 60.4:.1f} ms before")
+    print(f"  {'fps if card hides':<22} {1000.0 / serial:>7.1f}      "
+          f"(card work {CARD_MS:.1f} ms overlaps the host's)")
+    print()
+    print("what this does NOT settle:")
+    print("  - preparing is 62.3 ms of host code the pool does not touch, and it is the bigger half")
+    print("  - READBACK_BATCH is assumed; the log's own per-operation counts would replace it")
+    print("  - PROMOTED and WRITE_PERIOD come from a model with assumed locality; the title's real")
+    print("    access patterns are the measurement that turns this table from an estimate into a plan")
+    print()
+    print(f"sensitivity - host work after the pool, across the two assumptions we are least sure of:")
+    print(f"  {'promoted':>9} " + "".join(f"{f'every {p:.0f} fr':>14}" for p in (1, 5, 30, 300)))
+    for promoted in (0.0, 0.1, 0.25, 0.5):
+        row = ""
+        for period in (1.0, 5.0, 30.0, 300.0):
+            resident_mb = 114.7 * (1.0 - promoted)
+            promoted_mb = 114.7 * promoted
+            v = scan_ms(resident_mb) + copy_ms(promoted_mb) / period + 20.1 / READBACK_BATCH
+            row += f"{v:>14.2f}"
+        print(f"  {promoted:>8.0%} {row}")
+
+
+if __name__ == "__main__":
+    main()
