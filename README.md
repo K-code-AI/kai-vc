@@ -60,7 +60,7 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## What exists
 
-Seven crates, each tested, each with its measurements in `docs/uma.md`:
+Eight crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -70,6 +70,7 @@ Seven crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
 | `crates/submit` | submission bookkeeping that costs what changed: writes name themselves, flushes read the list, guard spans merge — measured 0.002–0.003 ms a frame against 0.020 ms for the bare walk the reference shape paid |
 | `crates/pe` | the title's image read without running it: headers, sections, imports, TLS — **68 DLLs and 587 functions, of which 7 modules and 37 functions are ours to write**, `xmem.dll`'s twelve being the whole unified-memory surface |
+| `crates/xmem` | the twelve functions the title asks `xmem.dll` for, and the ledger behind them — it reports the **title's** memory and never our process's, because a title told it is over budget stops streaming detail in |
 | `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |
 
 The architecture question is answered: **we can own the memory, the card samples our RAM correctly,

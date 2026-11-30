@@ -4,6 +4,44 @@ Facts, each with how it was learned, current as of the commit that touches it la
 is another project's it is named; where it is ours it says which log or which tool. Design direction
 is not here — that is `docs/uma.md`, and the reasoning behind any of it is in the git log.
 
+## The xmem contract, taken from two implementations that run this title
+
+`Valhalla-xmem` and `foxhound` both export `xmem.dll`, so the shapes below come from code that works
+rather than from a guess. They are what `crates/xmem` is built to answer.
+
+- **Signatures**: `XMemAlloc(size: usize, attributes: u64) -> *mut c_void`, `XMemFree(address,
+  attributes)`, `XMemAllocDefault` and `XMemFreeDefault` in the same shape,
+  `XMemIsToolsMemAvailable() -> BOOL`, `XMemAllocatePhysicalPages(...)`,
+  `XMemFreePhysicalPages(count: usize, pages: *const usize) -> BOOL`, `XMemMapPhysicalPages(...)`,
+  `XMemMapPhysicalPagesScatter(...)`, `XMemVirtualAlloc(...)`,
+  `XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL`, and
+  `XMemTransferMemory(kind: u32, size: usize) -> BOOL`. Physical pages are 2 MiB throughout, which
+  is the huge-page requirement arriving as an API rule.
+- **`WorkingSet` is an ABI, not a struct we may reorder**: `title_limit`, `title_used`,
+  `tools_limit`, `tools_used` (usize), `stack_used`, `physical_pages` (u32), `gpu_optimal_limit`,
+  `gpu_optimal_used`, `tools_gpu_optimal_limit`, `tools_gpu_optimal_used` (usize), `kernel_pool_used`,
+  `kernel_pool_limit` (u32) — 80 bytes, offsets pinned by a test. Newer titles pass other values in
+  `which` and read the same leading fields.
+- **`XMemGetWorkingSetStatistics` decides how the game looks.** A title budgets streaming, mip levels
+  and level of detail from these two numbers. The inspiration line reports the *process* commit as
+  `title_used`, and says what follows: 27 GB of use against a limit of 13.5, so the title believes
+  itself far over budget and stops bringing in distant detail — which reads as a rendering bug and
+  gets debugged as one. Ours answers from a ledger of the title's own allocations, never our
+  process's, and puts **our card tier in the `gpu_optimal` fields**, so the title sees a
+  console-shaped picture and its streaming decisions become feedback for our residency.
+- **`XMemTransferMemory`'s real case is kind 0, title memory back to the system**, in whole 2 MiB
+  pages, and it **lowers the limit the title is told** rather than raising our free RAM: a title that
+  handed 4 GB back expects 4 GB less. Refusing a transfer that would push the limit under the
+  current use is the safe answer; allowing one makes every later allocation fail.
+- **Residency has a signal beyond CPU writes.** VIctory-xmem added pages "the card was shown and the
+  CPU never touched" as promotion candidates, after the warm ones and inside the same budget: on an
+  RX 9070 that took paged title memory on the card from 3101 to 3871 MB and 41.1 to 41.4 fps, and to
+  4429 MB and 42.5 fps with more room. Their follow-up made the check cheap — only on wave ticks, in
+  a single pass over a page's views. Our `resident` decides from size, texels and locality and has no
+  "was bound for reading" input at all; `submit` records writes and nothing records reads. **That is
+  the missing input**, and it matters more here than there because our coherence cost depends on
+  knowing which of the two touched a page.
+
 ## What the title asks a loader for, read out of its image
 
 `cargo run -p pe --example imports` parses `game_scarlett_master.exe` without running it. The

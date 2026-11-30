@@ -1,0 +1,6 @@
+[package]
+name = "xmem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The twelve functions the title asks xmem.dll for, and the ledger behind them."
