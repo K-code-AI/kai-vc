@@ -194,8 +194,45 @@ Four things the machine told us that the plan had assumed:
   of faulting pages in, not of moving bytes — the kind of number that invites a wrong conclusion
   if it is not labelled.
 
-The remaining unknown is not faulting but **layout**: how much of a real working set can live
-linear without a swizzle. That needs the per-kind memory table, which is the next instrument.
+## The boundary is not bandwidth-limited, and that changes what to attack
+
+`spike/kind-table.py` parses the frame line that a Victory log already writes - it carries
+milliseconds *and* megabytes per kind - over the 284 frame lines of the reference run
+(`victory-nvidia-play-20261130-123338-352.log`, median 12.3 fps). No new build, no card.
+
+Busy window (the 263 frames under 20 fps, median 11.9 fps):
+
+| | ms/frame | MB/frame | implied rate |
+|---|---|---|---|
+| `preparing` | 62.3 | - | host code |
+| copies out | 35.6 | **60.3** | **1.7 GB/s** |
+| textures uploaded | 4.7 | 54.4 | 11.7 GB/s |
+| copying back | 20.1 | **0.89** | **0.04 GB/s** |
+| on the card | 22.6 | - | - |
+
+Two numbers in it are hard to argue with. **115 MB per frame crosses the boundary at an effective
+1.39 GB/s**, on a card whose link does roughly twenty times that; and **890 kilobytes of readback
+cost 20 ms with 0.00 ms attributed to waiting for the card**, which is 45 MB/s. Nothing in this
+run is short of bandwidth. The copies are slow because of per-operation host work - staging,
+bookkeeping, small pieces - not because the bytes are far away.
+
+That does not weaken the case for the pool; it changes what the pool is buying. The win is
+**deleting host-side work per operation**, so a design that merely moves the same operations
+across a faster path wins nothing, and a design that batches wins most of it. It also puts a
+number on the pool's own overhead, which is the question the fault measurements were for: 115 MB
+per frame at 2 MB granularity is 58 faults, and a write-protect fault costs 4 microseconds, so
+**watching the pool costs about 0.2 ms per frame - 0.7% of a 30 fps frame.** At 4 KB granularity
+the same traffic is 29,000 faults and 70 ms, which would be fatal. The two measurements that
+looked like separate questions turn out to be one argument.
+
+One caution on the table, kept where the numbers are: the categories are per-thread times that
+**overlap** - the log's own relay line says the frame line's copying-back is that thread's time
+while other threads' waits for it are counted elsewhere - so the columns do not sum to the frame
+and must not be quoted as if they did. What they establish is where time goes, and that none of
+it is the link.
+
+The remaining unknown is layout: how much of a real working set can live linear without a
+swizzle.
 
 ## What UMA buys, stated honestly
 
