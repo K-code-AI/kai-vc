@@ -18,7 +18,7 @@ log=${1:-$(ls -t "$LOGS"/*.log 2>/dev/null | head -1)}
 # Read once, colour out. Greps then work on a file, so none of them can die of a
 # broken pipe when a `head` takes its line and leaves - with pipefail on, that
 # would end the script halfway through its own report.
-tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.fps"' EXIT
+tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.fps" "$tmp.prev" "$tmp.prevfps"' EXIT
 sed 's/\x1b\[[0-9;]*m//g' "$log" > "$tmp"
 
 ts=$(grep -m1 -aoE '^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]' "$tmp" || true)
@@ -99,6 +99,37 @@ if [ -s "$tmp.fps" ]; then
   med=$(sed -n "$(( (n + 1) / 2 ))p" "$tmp.fps")
   under=$(awk '$1 < 25' "$tmp.fps" | wc -l)
   echo "  frames   : $n samples - min $lo, median $med, max $hi fps; $under under 25"
+  # The same numbers for the run before this one, from the log directory. What a
+  # change did is a comparison, and a comparison remembered across a week of runs is
+  # not a measurement - so the report carries its own baseline. Only the median is
+  # compared: the two runs differ in everything else (where you drove, what was
+  # loaded, whether the card was holding something), and the median is the one number
+  # that survives that. It says which log it is comparing against, because a
+  # comparison whose baseline you cannot check is decoration.
+  prev=""
+  for _c in $(ls -t "$LOGS"/*.log 2>/dev/null); do
+    [ "$_c" = "$log" ] && continue
+    # A log with fewer than twenty fps samples cannot have a median worth the
+    # word: the run of 2026-11-30 00:32 is 25 seconds of a title that never got to
+    # the world, and comparing 14.6 fps against its handful would be worse than
+    # saying nothing. So the search goes back to the newest run that measured
+    # something, and the row names it either way.
+    [ "$(grep -acE '[0-9]+\.[0-9]+ fps' "$_c" 2>/dev/null)" -ge 20 ] || continue
+    prev="$_c"
+    break
+  done
+  if [ -n "${prev:-}" ]; then
+    sed 's/\x1b\[[0-9;]*m//g' "$prev" > "$tmp.prev"
+    grep -aoE '[0-9]+\.[0-9]+ fps' "$tmp.prev" | awk '{print $1}' | sort -n > "$tmp.prevfps" || true
+    if [ -s "$tmp.prevfps" ]; then
+      pn=$(wc -l < "$tmp.prevfps")
+      pmed=$(sed -n "$(( (pn + 1) / 2 ))p" "$tmp.prevfps")
+      d=$(awk -v a="$med" -v b="$pmed" 'BEGIN { if (b > 0) printf "%+.0f%%", (a - b) * 100 / b; else print "?" }')
+      echo "  versus   : the run before ($(basename "$prev")) median $pmed fps over $pn samples - this one is $d"
+    else
+      echo "  versus   : no earlier run with enough samples to take a median from"
+    fi
+  fi
   grep -aoE 'textures [0-9.]+ ms [0-9.]+ MB' "$tmp" | sort -t' ' -k5 -rn | head -1 |
     sed 's/^/             biggest texture upload in one frame line: /'
 else
