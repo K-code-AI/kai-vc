@@ -1,7 +1,9 @@
-# foundation
+# Kai-VC
 
-Our own compatibility layer for the Xbox Series title in `/Data/Scarlet/game`, built for one
-machine and nothing else. Started empty on 2026-11-30; no code inherited.
+**Kai-VC is our own compatibility layer** for the Xbox Series title in `/Data/Scarlet/game`, built for
+one machine and nothing else. Started empty on 2026-11-30; no code inherited. The work is the
+`Kai-VC` branch of `K-code-AI/kai-vc`, checked out at `/Data/Scarlet/foundation` - the directory kept
+its earlier name so the running launcher and the owner's habits were not disturbed.
 
 **The bar: a steady 30 fps as the game renders it — not frame-generated — with Series S visual
 parity.** Performance, not maximum image quality.
