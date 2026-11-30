@@ -18,9 +18,13 @@ newest=$( {
   for d in "$DIST"/kai-vc-*/; do
     [ -f "$d/victory.exe" ] && printf '%s %s\n' "$(stat -c %Y "$d/victory.exe")" "${d%/}"
   done
-  for t in target/x86_64-pc-windows-msvc/release/victory.exe target/x86_64-pc-windows-msvc/diag/victory.exe; do
-    [ -f "$t" ] && printf '%s %s\n' "$(stat -c %Y "$t")" "$(dirname "$t")"
-  done
+  # Only the release build of the build tree. The diagnostics build lands in
+  # target/.../diag/ and is built last most evenings, so as a candidate it won
+  # on mtime once and put an instrumented program where the game looks for the
+  # ordinary one - which costs frame rate on its own account and quietly
+  # invalidates whatever the next run was meant to measure.
+  t=target/x86_64-pc-windows-msvc/release/victory.exe
+  [ -f "$t" ] && printf '%s %s\n' "$(stat -c %Y "$t")" "$(dirname "$t")"
 } 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
 
 [ -n "$newest" ] || { echo "no build under $DIST/kai-vc-* or in target/"; exit 1; }
