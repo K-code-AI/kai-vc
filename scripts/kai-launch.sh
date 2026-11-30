@@ -95,6 +95,16 @@ ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
 #       4,570 uploaded slots re-examined against 1,206 due, the oldest due one
 #       waiting 14,983 frames. Off, those slots leave the queue as a buffer
 #       view's does, so a pass reaches the ones with work sooner.
+#   FRONT_SIFT, FLUSH_SIFT       the biggest single number in our own frame
+#       line, and off: the 19:32 run of 2026-11-29 spent 64.4 ms a frame
+#       preparing, 44.3 of it in the lists' steps, and 33.0 ms of that in
+#       refreshes - 39 flushes over 7,206 steps, **5,876 of which are counted as
+#       known to copy nothing**. Both sifts take exactly those out on all the
+#       threads before the write watch is asked ahead, and ask it for what is
+#       left only; without them the asking ahead takes all 7,206 and each is
+#       sifted beside the others' copies instead (host.rs, `front_sift`,
+#       `flush_sift` - both read through `switch::on`, which is off unless named,
+#       and the run's log contains no sifting of any kind).
 SET_DEFAULTS=(
   VICTORY_CARD_ROOM_FOR_TARGETS_MB=768
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
@@ -102,6 +112,7 @@ SET_DEFAULTS=(
   VICTORY_GUARD_REST=50000
   VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
   VICTORY_QUEUE_HOST_TEXTURES=0
+  VICTORY_FRONT_SIFT=1 VICTORY_FLUSH_SIFT=1
 )
 # Their whole set, for `--fox`: the rest of what they run, including the ones
 # that change the picture (AMBIENT, HAIR) and the renderer-port work, which is
@@ -323,7 +334,18 @@ do_check() {
 do_verdict() {
   local v="$REPO/scripts/kai-verdict.sh"
   [ -x "$v" ] || v="bash $REPO/scripts/kai-verdict.sh"
-  if [ -f "$v" ]; then bash "$v"; else say "no kai-verdict.sh at $REPO/scripts/"; fi
+  if [ ! -f "$v" ]; then say "no kai-verdict.sh at $REPO/scripts/"; return; fi
+  bash "$v"
+  # And the same run against the one before it. Reading a single run answers
+  # "what happened"; only the row beside the previous one answers "did last
+  # night's changes help", and asking someone with no time to run a second
+  # command to find that out is asking too much. Two runs in different parts of
+  # the game differ by more than a build does, which the table says for itself.
+  local d="$REPO/scripts/kai-diff.sh"
+  if [ -f "$d" ]; then
+    echo
+    bash "$d" || say "the comparison could not read those runs"
+  fi
 }
 
 do_warm() {
