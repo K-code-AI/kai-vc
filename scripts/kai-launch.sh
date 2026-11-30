@@ -194,14 +194,27 @@ launch_note() {
   # `play` deletes every VICTORY_* that is not on its kept list before spawning
   # the title, and one of the kept ones is this: the header it writes carries
   # what the launcher saw, because none of it is knowable afterwards. A run
-  # measured while another program holds 9.5 GB of the card is not the same
-  # measurement as one without, and the frame's own numbers do not say which
-  # it was - the last evening's run at 14.6 fps was read for an hour before
-  # that was noticed at all.
+  # measured while another program holds most of the card is not the same
+  # measurement as one without, and the frame's own numbers alone do not say
+  # which it was: the 14.6 fps run was assumed to have been starved, and its
+  # own budget line (11,466 of 12,227 MB) later said the card was nearly free.
+  # Read the header's line, then the first memory line, before blaming anything
+  # outside this program.
+  # cool_fox's play-proton.sh measures about half a gigabyte of the card back
+  # from this single option - 4,654 to 4,142 MB in use at the end of a run,
+  # frames no slower - by keeping the upload heaps in the PC's memory instead of
+  # the card's. Set only where unset, as they set it: the variable is a
+  # comma-separated list, and a value already in the environment may carry
+  # options this file cannot see or must not repeat. `play` scrubs only names
+  # beginning VICTORY_, so this reaches vkd3d-proton untouched.
+  if [ -z "${VKD3D_CONFIG:-}" ]; then
+    VKD3D_CONFIG=no_upload_hvv
+    export VKD3D_CONFIG
+  fi
   local note="card ${CARD_FREE:-?} MB free of ${CARD_TOTAL:-?}, planning with ${CARD_BUDGET:-what the driver reports}"
   note="$note; priorities $([ "${NICE_LIMIT:-0}" -gt 0 ] && echo "may be raised (RLIMIT_NICE $NICE_LIMIT)" || echo "REFUSED (RLIMIT_NICE ${NICE_LIMIT:-0}): no thread boost, and pipeline waits are given up")"
   [ -n "${FOX:-}" ] && note="$note; started with --fox (cool_fox's set, the picture-changing ones included)"
-  note="$note; launcher $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  note="$note; vkd3d ${VKD3D_CONFIG}; launcher $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   export VICTORY_LAUNCH_NOTE="$note"
 }
 
