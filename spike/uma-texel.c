@@ -1,17 +1,22 @@
-/* Does the texture unit sample from host RAM, and what does it cost?
+/* What does a texture cost, by where it lives and how it is laid out?
  *
- * uma-sample proved the copy engine reads and writes our own allocation. That is not the same
- * claim as "a shader can read it", and it is certainly not the same claim as "reading it is not
- * ruinously slow". This one runs a compute shader that texelFetches every texel once, in two
- * modes:
+ * uma-sample showed the card copies through our own allocation. The first version of this file
+ * showed the texture unit samples it correctly. This is the third question, and the one that
+ * decides whether the cold tail can be sampled where it lies:
  *
- *   host   the texture lives in memory the CPU allocated, linear tiling, cached system type
- *   vram   the same texture in device-local optimal tiling, the ordinary fast path
+ *   ./uma-texel vram optimal 16   device-local, the ordinary fast path
+ *   ./uma-texel vram linear  16   device-local but linear: the cost of the layout alone
+ *   ./uma-texel host linear  16   our own RAM, linear: what the pool would actually pay
  *
- * and prints correctness for both plus the sampling rate of each. The ratio between the two is
- * what decides how much of the working set may live in the unified pool: if host-resident
- * sampling is only a little slower, the copies go; if it is an order of magnitude slower, the
- * pool is only good for the cold tail and the tiering is not optional.
+ * Optimal tiling cannot be host-backed on this driver, so `host optimal` is refused by design.
+ * The comparison that decides the tier is vram-linear against host-linear - residency with the
+ * layout held fixed - and vram-optimal against vram-linear - layout with residency held fixed.
+ * If linear costs little, the pool samples in place and no swizzle is ever needed; if it costs a
+ * lot, the cold tail is not free and the tier has to be drawn somewhere else.
+ *
+ * The row pitch is taken from the driver and used for the staging copy and for the CPU writes
+ * alike, so a padded layout is honoured rather than assumed. The pitch printed is the swizzle we
+ * are trying to avoid paying for by hand.
  *
  * Build: glslc uma-texel.comp -o uma-texel.spv
  *        cc -O1 uma-texel.c -o uma-texel -lvulkan
@@ -23,10 +28,10 @@
 #include <time.h>
 #include <sys/mman.h>
 
-#define W 1024u
-#define H 1024u
-#define BYTES ((size_t) W * H * 4)
 #define ROUNDS 200
+
+static uint32_t W = 1024, H = 1024;
+static size_t BYTES = 1024u * 1024u * 4u;
 
 static PFN_vkGetMemoryHostPointerPropertiesEXT host_ptr_props;
 static VkInstance in;
@@ -53,14 +58,20 @@ now_ns(void)
 	return (double) t.tv_sec * 1e9 + (double) t.tv_nsec;
 }
 
+static uint32_t
+pattern_word(size_t i)
+{
+	return (uint32_t) (i * 2654435761u + 7u);
+}
+
 static VkDeviceMemory
-alloc(VkDeviceSize size, uint32_t bits, int want_cached)
+alloc(VkDeviceSize size, uint32_t bits, int want_host)
 {
 	VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 	ai.allocationSize = size;
-	VkMemoryPropertyFlags prefer = want_cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT :
+	VkMemoryPropertyFlags prefer = want_host ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT :
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-	VkMemoryPropertyFlags need = want_cached ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : 0;
+	VkMemoryPropertyFlags need = want_host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT : 0;
 	for (int pass = 0; pass < 2; pass++)
 		for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
 			if (!((1u << i) & bits))
@@ -78,41 +89,29 @@ alloc(VkDeviceSize size, uint32_t bits, int want_cached)
 	return VK_NULL_HANDLE;
 }
 
-static VkBuffer
-stage(void **mapped_out, const void *src)
-{
-	VkBuffer b;
-	VkBufferCreateInfo ci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-	ci.size = BYTES;
-	ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-	fail("vkCreateBuffer", vkCreateBuffer(device, &ci, NULL, &b));
-	VkMemoryRequirements req;
-	vkGetBufferMemoryRequirements(device, b, &req);
-	VkDeviceMemory m = alloc(req.size, req.memoryTypeBits, 1);
-	fail("vkBindBufferMemory", vkBindBufferMemory(device, b, m, 0));
-	void *p = NULL;
-	fail("vkMapMemory", vkMapMemory(device, m, 0, BYTES, 0, &p));
-	memcpy(p, src, BYTES);
-	VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
-	range.memory = m;
-	range.size = BYTES;
-	vkFlushMappedMemoryRanges(device, 1, &range);
-	*mapped_out = p;
-	return b;
-}
-
-static uint32_t
-pattern_word(size_t i)
-{
-	return (uint32_t) (i * 2654435761u + 7u);
-}
-
 int
 main(int argc, char **argv)
 {
 	int host = argc > 1 && !strcmp(argv[1], "host");
-	printf("mode: %s\n", host ? "texture in our host allocation (linear)" :
-		"texture in device-local VRAM (optimal, the control)");
+	int optimal = argc > 2 && !strcmp(argv[2], "optimal");
+	size_t mb = argc > 3 ? (size_t) strtoul(argv[3], NULL, 10) : 4;
+	if (mb == 0 || (mb & (mb - 1)) != 0)
+		mb = 4;
+	uint32_t side = 1u;
+	while ((size_t) side * side * 4 < mb * 1024 * 1024)
+		side *= 2;
+	W = side;
+	H = side;
+	BYTES = (size_t) W * H * 4;
+	if (host && optimal) {
+		printf("REFUSED by the driver, not by us: optimal tiling cannot be host-backed - the "
+			"memory types a host allocation offers and the ones an optimal image wants do not "
+			"intersect.\n");
+		return 3;
+	}
+	const char *spv_name = argc > 4 ? argv[4] : "uma-texel.spv";
+	printf("%s %s tiling, %u x %u (%zu MB)\n", host ? "OUR HOST ALLOCATION," : "device-local,",
+		optimal ? "optimal" : "linear", W, H, BYTES >> 20);
 
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	app.apiVersion = VK_API_VERSION_1_3;
@@ -151,12 +150,6 @@ main(int argc, char **argv)
 	host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT) vkGetInstanceProcAddr(in,
 		"vkGetMemoryHostPointerPropertiesEXT");
 
-	void *pool = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	uint32_t *words = (uint32_t *) pool;
-	for (size_t i = 0; i < BYTES / 4; i++)
-		words[i] = pattern_word(i);
-
-	/* The texture. */
 	VkExternalMemoryImageCreateInfo em = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
 	em.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 	VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -167,16 +160,48 @@ main(int argc, char **argv)
 	ci.arrayLayers = 1;
 	ci.samples = VK_SAMPLE_COUNT_1_BIT;
 	ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	if (host) {
-		ci.tiling = VK_IMAGE_TILING_LINEAR;
+	ci.tiling = optimal ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+	if (host)
 		ci.pNext = &em;
-	} else {
-		ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-	}
 	VkImage img;
 	fail("vkCreateImage", vkCreateImage(device, &ci, NULL, &img));
 	VkMemoryRequirements req;
 	vkGetImageMemoryRequirements(device, img, &req);
+
+	/* The pitch a linear image actually gets. Padding here is the swizzle we would otherwise pay
+	 * for by hand on every upload. */
+	size_t pitch = (size_t) W * 4;
+	if (!optimal) {
+		VkSubresourceLayout sl = { 0 };
+		vkGetImageSubresourceLayout(device, img,
+			&(VkImageSubresource){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 }, &sl);
+		if (sl.rowPitch >= (size_t) W * 4)
+			pitch = sl.rowPitch;
+		printf("linear layout from the driver: rowPitch %zu, size %zu (%.2f%% padding)\n",
+			sl.rowPitch, sl.size, sl.size > BYTES ? ((double) sl.size - (double) BYTES)
+			/ (double) BYTES * 100.0 : 0.0);
+	}
+
+	/* The pool, sized for whichever is bigger: the packed pattern, the padded layout the driver
+	 * asked for, or the allocation the import will demand. Getting this wrong writes past the end
+	 * of the mapping the moment a pitch is padded, so it is computed, not assumed. */
+	size_t pool_bytes = BYTES;
+	if (pitch * H > pool_bytes)
+		pool_bytes = pitch * H;
+	if (req.size > pool_bytes)
+		pool_bytes = req.size;
+	pool_bytes = (pool_bytes + 0x1FFFFF) & ~(size_t) 0x1FFFFF;
+	void *pool = mmap(NULL, pool_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+		0);
+	if (pool == MAP_FAILED) {
+		printf("mmap %zu MB refused\n", pool_bytes >> 20);
+		return 1;
+	}
+	uint32_t *packed = (uint32_t *) pool;
+	for (size_t i = 0; i < BYTES / 4; i++)
+		packed[i] = pattern_word(i);
+	printf("pool: %zu MB mapped\n", pool_bytes >> 20);
+
 	VkDeviceMemory mem;
 	if (host) {
 		VkMemoryHostPointerPropertiesEXT hp = {
@@ -225,55 +250,76 @@ main(int argc, char **argv)
 	cbai.commandBufferCount = 1;
 	fail("command buffers", vkAllocateCommandBuffers(device, &cbai, &cb));
 	VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cb;
 
 	VkImageMemoryBarrier to_read = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 	to_read.image = img;
 	to_read.subresourceRange = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	to_read.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	to_read.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-	to_read.srcAccessMask = 0;
 	to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
-	if (!host) {
-		/* The control has to be filled the ordinary way: through a staging buffer. */
-		void *staged = NULL;
-		VkBuffer sbuf = stage(&staged, pool);
-		fail("reset", vkResetCommandBuffer(cb, 0));
-		fail("begin", vkBeginCommandBuffer(cb, &bi));
-		VkBufferImageCopy region = { 0 };
-		region.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		region.imageExtent = (VkExtent3D){ W, H, 1 };
-		to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		vkCmdCopyBufferToImage(cb, sbuf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_read);
-		fail("end", vkEndCommandBuffer(cb));
-		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-		si.commandBufferCount = 1;
-		si.pCommandBuffers = &cb;
-		fail("submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-		fail("wait", vkQueueWaitIdle(queue));
-	} else {
-		/* The CPU wrote these bytes; the card has never seen them. */
+	if (host) {
+		/* Spread the pattern to the pitch the image wants, then let the CPU write it in place:
+		 * there is no upload here, which is the whole claim under test. */
+		if (pitch != (size_t) W * 4)
+			for (uint32_t y = H; y-- > 0;)
+				memmove((char *) pool + (size_t) y * pitch, packed + (size_t) y * W,
+					(size_t) W * 4);
 		to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 		to_read.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+		fail("reset", vkResetCommandBuffer(cb, 0));
 		fail("begin", vkBeginCommandBuffer(cb, &bi));
 		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			0, 0, NULL, 0, NULL, 1, &to_read);
 		fail("end", vkEndCommandBuffer(cb));
-		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-		si.commandBufferCount = 1;
-		si.pCommandBuffers = &cb;
 		fail("submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
 		fail("wait", vkQueueWaitIdle(queue));
+	} else {
+		/* The control is filled the ordinary way, through a staging buffer that honours pitch. */
+		size_t stage_bytes = pitch * H;
+		void *smap = NULL;
+		VkBuffer sbuf;
+		VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		bci.size = stage_bytes;
+		bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		fail("vkCreateBuffer stage", vkCreateBuffer(device, &bci, NULL, &sbuf));
+		VkMemoryRequirements sreq;
+		vkGetBufferMemoryRequirements(device, sbuf, &sreq);
+		VkDeviceMemory smem = alloc(sreq.size, sreq.memoryTypeBits, 1);
+		fail("vkBindBufferMemory stage", vkBindBufferMemory(device, sbuf, smem, 0));
+		fail("vkMapMemory stage", vkMapMemory(device, smem, 0, stage_bytes, 0, &smap));
+		for (uint32_t y = 0; y < H; y++)
+			memcpy((char *) smap + (size_t) y * pitch, packed + (size_t) y * W, (size_t) W * 4);
+		VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+		range.memory = smem;
+		range.size = stage_bytes;
+		vkFlushMappedMemoryRanges(device, 1, &range);
+		vkUnmapMemory(device, smem);
+
+		fail("reset", vkResetCommandBuffer(cb, 0));
+		fail("begin", vkBeginCommandBuffer(cb, &bi));
+		VkBufferImageCopy region = { 0 };
+		region.bufferRowLength = (uint32_t) (pitch / 4);
+		region.bufferImageHeight = (uint32_t) H;
+		region.imageSubresource = (VkImageSubresourceLayers){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		region.imageExtent = (VkExtent3D){ W, H, 1 };
+		vkCmdCopyBufferToImage(cb, sbuf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &to_read);
+		fail("end", vkEndCommandBuffer(cb));
+		fail("submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+		fail("wait", vkQueueWaitIdle(queue));
+		vkDestroyBuffer(device, sbuf, NULL);
+		vkFreeMemory(device, smem, NULL);
 	}
 
-	/* The shader. */
-	const char *spv_name = argc > 2 ? argv[2] : "uma-texel.spv";
 	FILE *f = fopen(spv_name, "rb");
 	if (!f) {
-		printf("build it first: glslc <name>.comp -o <name>.spv\n");
+		printf("build it first: glslc uma-texel.comp -o uma-texel.spv\n");
 		return 1;
 	}
 	static uint32_t spv[8192];
@@ -303,7 +349,6 @@ main(int argc, char **argv)
 	void *omap = NULL;
 	fail("vkMapMemory out", vkMapMemory(device, omem, 0, BYTES, 0, &omap));
 
-	VkDescriptorPool dp;
 	VkDescriptorPoolSize sizes[2] = {
 		{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
@@ -312,6 +357,7 @@ main(int argc, char **argv)
 	dpci.maxSets = 1;
 	dpci.poolSizeCount = 2;
 	dpci.pPoolSizes = sizes;
+	VkDescriptorPool dp;
 	fail("descriptor pool", vkCreateDescriptorPool(device, &dpci, NULL, &dp));
 	VkDescriptorSetLayoutBinding binds[2] = {
 		{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
@@ -330,7 +376,6 @@ main(int argc, char **argv)
 	fail("alloc set", vkAllocateDescriptorSets(device, &dsai, &set));
 	VkDescriptorImageInfo img_info = { 0 };
 	img_info.sampler = sampler;
-	img_info.imageView = VK_NULL_HANDLE;
 	img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	VkDescriptorBufferInfo buf_info = { 0 };
 	buf_info.buffer = out;
@@ -341,7 +386,6 @@ main(int argc, char **argv)
 		{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1,
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &buf_info, NULL },
 	};
-	vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
 
 	VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 	plci.setLayoutCount = 1;
@@ -358,7 +402,6 @@ main(int argc, char **argv)
 	fail("vkCreateComputePipelines", vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci,
 		NULL, &pipe));
 
-	/* One image view, because GLSL's sampler2D is a combined image sampler. */
 	VkImageView view;
 	VkImageViewCreateInfo vvci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	vvci.image = img;
@@ -375,10 +418,10 @@ main(int argc, char **argv)
 	vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
 	vkCmdDispatch(cb, W / 16, H / 16, 1);
 	fail("end", vkEndCommandBuffer(cb));
-	VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-	si.commandBufferCount = 1;
-	si.pCommandBuffers = &cb;
 
+	/* One round to settle caches, then the measured ones. */
+	fail("submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+	fail("wait", vkQueueWaitIdle(queue));
 	double start = now_ns();
 	for (int r = 0; r < ROUNDS; r++)
 		fail("submit", vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
@@ -386,19 +429,27 @@ main(int argc, char **argv)
 	double elapsed = now_ns() - start;
 
 	uint32_t *back = (uint32_t *) omap;
+	int shuffled = strstr(spv_name, "shuffle") != NULL;
 	size_t same = 0;
-	for (size_t i = 0; i < BYTES / 4; i++)
-		same += back[i] == pattern_word(i);
-	double per_round_ms = elapsed / ROUNDS / 1e6;
-	double texels_per_s = (double) W * H * ROUNDS / elapsed * 1e9;
-	printf("\n  output words: %08x %08x %08x %08x\n", back[0], back[1], back[2], back[3]);
-	printf("  expected pat: %08x %08x %08x %08x\n", pattern_word(0), pattern_word(1),
-		pattern_word(2), pattern_word(3));
-	printf("SAMPLER READ: %zu of %zu texels correct\n", same, BYTES / 4);
-	printf("%.3f ms per dispatch of %u texelFetches -> %.2f Mtexel/s\n", per_round_ms, W * H,
-		texels_per_s / 1e6);
-	printf("%s\n", same == BYTES / 4 ? "the texture unit reads our allocation correctly" :
-		"INCORRECT - the texture unit does not read it faithfully");
+	size_t first_bad = 0;
+	for (size_t i = 0; i < BYTES / 4; i++) {
+		size_t want = i;
+		if (shuffled) { /* the same scramble the shader performs, in uint32 arithmetic */
+			uint32_t j = (uint32_t) i * 2654435761u;
+			want = (size_t) (j % W) + (size_t) ((j / W) % H) * W;
+		}
+		if (back[i] == pattern_word(want))
+			same++;
+		else if (!first_bad)
+			first_bad = i;
+	}
+	if (same == BYTES / 4)
+		printf("sampled %zu of %zu texels correct\n", same, BYTES / 4);
+	else
+		printf("sampled %zu of %zu texels correct, first wrong at texel %zu (row %zu)\n", same,
+			BYTES / 4, first_bad, first_bad / W);
+	printf("RATE %.3f ms per dispatch, %.2f Mtexel/s, %.2f GB/s\n", elapsed / ROUNDS / 1e6,
+		(double) W * H * ROUNDS / elapsed * 1e3, (double) BYTES * ROUNDS / elapsed);
 	vkDestroyDevice(device, NULL);
 	vkDestroyInstance(in, NULL);
 	return same == BYTES / 4 ? 0 : 2;

@@ -85,8 +85,11 @@ the title's memory rather than in theory (`docs/uma.md` holds all of it, with th
 
 **Next:**
 
-1. **Layout.** How much of a real working set can live linear without a swizzle - the one open
-   cost of the cold tail, measured as sampling rate against texture size and tiling.
+1. **Layout - answered.** Linear tiling costs nothing on this driver and the driver's linear pitch
+   has zero padding, so **no swizzle is ever needed**: the CPU writes rows as the title has them.
+   But residency costs 2.4x read in order and **16x read scattered (1.4 GB/s)**, while VRAM does not
+   care which. The tier is therefore drawn by **access pattern first, hotness second** - see the
+   matrix in `docs/uma.md`.
 2. **A host design that does not reproduce `preparing`.** It is 62 ms of our own code against 22.6
    ms on the card, and it is the other half of the 30 fps problem; the batch lesson above applies
    to it most of all.

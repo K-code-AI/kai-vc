@@ -231,8 +231,46 @@ while other threads' waits for it are counted elsewhere - so the columns do not 
 and must not be quoted as if they did. What they establish is where time goes, and that none of
 it is the link.
 
-The remaining unknown is layout: how much of a real working set can live linear without a
-swizzle.
+## Linear is free; residency is not, and locality multiplies it
+
+The last open cost was layout: if a linear texture sampled slowly, the pool would need a swizzle
+on every write and the design would collapse into a copy by another name. `spike/uma-texel.c` now
+takes tiling, residency and size as arguments, and reads the pitch from the driver rather than
+assuming it. Two shaders: `uma-texel.comp` walks texels in order, `uma-shuffle.comp` applies a
+multiplicative scramble so neighbouring threads read unrelated texels - taking away the coalescing
+that host memory is worst at. All thirty configurations returned every texel correct.
+
+Mtexel/s, RTX 5070, `R32_UINT`, 200 dispatches after a warm-up:
+
+| | 4 MB | 16 MB | 64 MB |
+|---|---|---|---|
+| **in order** - VRAM optimal | 5,280 | 5,476 | 5,500 |
+| **in order** - VRAM linear | 5,367 | 5,556 | 5,540 |
+| **in order** - **our RAM, linear** | 2,187 | 2,242 | 2,244 |
+| **scattered** - VRAM optimal | 5,490 | 5,580 | 5,494 |
+| **scattered** - VRAM linear | 5,226 | 5,302 | 5,396 |
+| **scattered** - **our RAM, linear** | **343** | **362** | **342** |
+
+**Linear tiling costs nothing.** In VRAM it matches optimal to within measurement noise at every
+size, and the driver's linear layout came back with `rowPitch` exactly `width x 4` - **zero
+padding** at 1024, 2048 and 4096. So there is no swizzle to pay for: the CPU writes rows in the
+order the title already has them and the card samples them at full speed. That closes the layout
+question in the pool's favour.
+
+**Residency costs, and locality multiplies it.** Reading our RAM in order is 2.4x slower than
+VRAM, flat across 16x the working set. Reading it scattered is **16x slower - 1.4 GB/s**, while
+VRAM does not move at all between ordered and scattered. The tier boundary therefore has to be
+drawn by **access pattern first and hotness second**: the pool holds what the CPU writes and the
+card reads coherently (vertex and index data, streamed buffers, compute-style access, anything the
+CPU touches at all), and anything sampled with scattered coordinates stays in VRAM regardless of
+how cold it is.
+
+Two honest limits on that. A full permutation is harsher than real texture sampling, which has
+screen-space coherence, so a game sits somewhere between 2.4x and 16x and each resource kind needs
+its locality estimated rather than assumed. And this qualifies the slogan this document has been
+carrying: the link is not short of bandwidth, true, but **our unified memory is unified in address
+space, not in access speed** - the console's GPU reads its own RAM without that cliff. A design
+that treats the pool as if it were VRAM will find the 16x on the first random-access texture.
 
 ## What UMA buys, stated honestly
 
