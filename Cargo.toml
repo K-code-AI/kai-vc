@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/pool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+libc = "0.2"
+
+# The bar is a steady 30 fps as rendered. Nothing is won by a debug build of anything, and a
+# release profile with line tables is what makes a profile run worth reading.
+[profile.release]
+debug = "line-tables-only"
+incremental = false
+lto = "thin"

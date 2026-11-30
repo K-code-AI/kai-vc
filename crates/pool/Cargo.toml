@@ -1,0 +1,9 @@
+[package]
+name = "pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The unified memory pool: one range of host addresses the title believes are its own, which the card samples directly."
+
+[dependencies]
+libc.workspace = true

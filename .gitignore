@@ -7,3 +7,6 @@ a.out
 spike/uma-sample
 spike/uma-texel
 spike/*.spv
+/target
+crates/pool/examples/probe
+/target/
