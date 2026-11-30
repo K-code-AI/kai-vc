@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod memcmp;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
