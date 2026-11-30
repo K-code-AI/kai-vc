@@ -968,6 +968,19 @@ pub(crate) fn page_written(at: usize, len: usize) {
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
 const REMAP_LIMIT: usize = 1 << 15;
 
+/// How far past `limit` the history grows before [`RemapQueue::record`]
+/// trims it (`VICTORY_REMAP_SLACK=0`: not at all, as upstream's pull request
+/// 2607 left it).
+///
+/// The history is full from the first minutes on, and then every record that
+/// did not join the last one took all the unpublished ones out, sorted them
+/// and put them back, under the one lock that the title's threads, the
+/// landing threads and the texture pass all take. With room to grow, that is
+/// done once in `slack` records instead. Small histories keep no slack.
+fn remap_slack(limit: usize) -> usize {
+    if limit >= 1024 && crate::toggled!("VICTORY_REMAP_SLACK") { limit / 2 } else { 0 }
+}
+
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,
     latest: u64,
@@ -1005,40 +1018,36 @@ impl RemapQueue {
             *last_end = (*last_end).max(end);
             return false;
         }
-        if self.ranges.len() == limit {
+        if self.ranges.len() >= limit + remap_slack(limit) {
+            // (With nothing unpublished this drops the oldest and appends the
+            // new one, `slack` more of the oldest with it.)
             let first_unpub = self.ranges.partition_point(|(seq, _)| *seq <= self.published);
-            let unpub_len = self.ranges.len() - first_unpub;
-            if unpub_len > 0 {
-                let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(unpub_len + 1);
-                for (_, range) in self.ranges.drain(first_unpub..) {
-                    unpub.push(range);
-                }
-                unpub.push((start, end));
-                join(&mut unpub);
-                let needed = first_unpub + unpub.len();
-                let mut overflow = false;
-                if needed > limit {
-                    let drop_n = needed - limit;
-                    for _ in 0..drop_n.min(self.ranges.len()) {
-                        self.evicted = self.ranges.pop_front().unwrap().0;
-                        overflow = true;
-                    }
-                    let room = limit.saturating_sub(self.ranges.len());
-                    if unpub.len() > room {
-                        self.evicted = self.latest;
-                        overflow = true;
-                        let keep_from = unpub.len() - room;
-                        unpub.drain(..keep_from);
-                    }
-                }
-                for range in unpub {
-                    self.ranges.push_back((self.latest, range));
-                }
-                return overflow;
+            let mut unpub: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len() - first_unpub + 1);
+            for (_, range) in self.ranges.drain(first_unpub..) {
+                unpub.push(range);
             }
-            self.evicted = self.ranges.pop_front().unwrap().0;
-            self.ranges.push_back((self.latest, (start, end)));
-            return true;
+            unpub.push((start, end));
+            join(&mut unpub);
+            let needed = first_unpub + unpub.len();
+            let mut overflow = false;
+            if needed > limit {
+                let drop_n = needed - limit;
+                for _ in 0..drop_n.min(self.ranges.len()) {
+                    self.evicted = self.ranges.pop_front().unwrap().0;
+                    overflow = true;
+                }
+                let room = limit.saturating_sub(self.ranges.len());
+                if unpub.len() > room {
+                    self.evicted = self.latest;
+                    overflow = true;
+                    let keep_from = unpub.len() - room;
+                    unpub.drain(..keep_from);
+                }
+            }
+            for range in unpub {
+                self.ranges.push_back((self.latest, range));
+            }
+            return overflow;
         }
         self.ranges.push_back((self.latest, (start, end)));
         false
