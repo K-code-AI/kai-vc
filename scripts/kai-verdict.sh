@@ -74,6 +74,22 @@ if [ -n "$newest" ] && [ "$(stat -c %Y "$newest")" -ge "$((start - 5))" ]; then
   bash "$HERE/kai-crash.sh" "$newest" 2>/dev/null | sed -n '3,12p' | sed 's/^/             /'
 else
   echo "  crash    : no dump from this run."
+  # How it stopped, which a dump cannot say. A title that ends itself by
+  # writing to address 0 is the GPU watchdog, 30 s after the frame loop stops:
+  # not our failure, and cool_fox's VICTORY_POKE (title+0x71b6330 bit 0, held
+  # set so the count restarts) is the bypass - not ported here, because our runs
+  # have gone 20 minutes without it. Anything else with no ending line at all
+  # was killed from outside: the OOM killer takes a process that grew past the
+  # PC's memory, which a card-sized budget under Wine makes possible.
+  if grep -aq "ending the title" "$tmp" 2>/dev/null; then
+    echo "  ended    : the title suspended and ended - a stop, not a failure."
+  elif grep -aq "pipeline failures" "$tmp" 2>/dev/null; then
+    echo "  ended    : the last line is the shutdown summary; the log was closed as it ended."
+  else
+    echo "  ended    : NO ending line - the process was stopped from outside or killed."
+    echo "             (a write to address 0 is the title's own watchdog, 30 s after the frame"
+    echo "             loop stops; nothing in the log means look at dmesg for the OOM killer)"
+  fi
 fi
 
 # --- the frame story --------------------------------------------------------
