@@ -33,6 +33,23 @@ else
 fi
 echo "     started ${ts:-?} UTC   last line $(tail -1 "$tmp" | cut -c1-19)   $(wc -l < "$tmp") lines"
 
+# A log with no frame lines has nothing for any row below to measure. The run of
+# 2026-11-30 00:32 is one line long - the title died before its first present - and
+# the report for it came out as twenty rows of "not said", which reads like a broken
+# game rather than an empty file. Say what there is, and stop: a report whose every
+# number is missing is not a report, and a short answer that quotes the log is.
+if ! grep -qaE '[0-9]+\.[0-9]+ fps' "$tmp"; then
+  echo "     NO MEASURED FRAMES - $(wc -l < "$tmp" | tr -d ' ') line(s) in the log: the run"
+  echo "     never reached a present, so every number the rows below would print is"
+  echo "     absent rather than bad. What the log does say:"
+  # `|| true` on each: with pipefail on, a grep that finds nothing is an error, and
+  # the guard that explains an empty log must not itself die on one.
+  grep -aE 'ERROR|WARN|panic|abort|fatal' "$tmp" | tail -5 | sed 's/^/       /' | cut -c1-152 || true
+  if ! grep -qaE 'ERROR|WARN|panic|abort|fatal' "$tmp"; then
+    tail -3 "$tmp" | sed 's/^/       /' | cut -c1-152 || true
+  fi
+  exit 0
+fi
 # --- what was running -------------------------------------------------------
 if grep -qa 'restarting command="cmd.exe' "$tmp"; then
   echo "  restart  : cmd.exe - the Wine path. The PowerShell stub is not in play."
