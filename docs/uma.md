@@ -31,7 +31,40 @@ not a cliff. The copies are the cliff.
 | `/dev/dma_heap/system` | **present** — `crw------- root root`. System-RAM dma-buf heap exists, so RAM can be allocated as a dma-buf, `mmap`'d by the CPU and imported by Vulkan. Needs a udev rule to grant access. |
 | Huge pages | `HugePages_Total: 0`, THP `madvise`. 2 MB pages available but must be reserved (`vm.nr_hugepages`) — a sysctl, not a code problem. |
 | `userfaultfd` | present in kallsyms. |
-| `VK_EXT_external_memory_host` | the name **is** in `libnvidia-glcore.so.620.73.04` (one hit). Not proof of support — [the extension imports host allocations into `VkDeviceMemory`](https://registry.khronos.org/VulkanSC/specs/1.0-extensions/man/html/VK_EXT_external_memory_host.html) and [NVIDIA developers have been asked for it](https://forums.developer.nvidia.com/t/add-support-for-vk-ext-external-memory_host-in-the-future-release/123334). **Only enumerating device extensions settles it**, which touches the GPU, so it is a spike task and not a claim. |
+| `VK_EXT_external_memory_host` | **present**, and a `SAMPLED` image over a host allocation is
+  supported and importable — measured, see below. |
+
+## Measured on the driver, 2026-11-30 10:15
+
+`spike/uma-probe.c`, run with the owner's permission and **allocating nothing** — instance and
+property queries only. This overturned two things written above, both of which I had stated as
+constraints:
+
+- **`VK_EXT_external_memory_host` is present.** Not a string in a binary — the driver reports a
+  `SAMPLED` image as creatable over a **host allocation**, compatible and **importable**. The
+  recipe's step 2 works on this GPU.
+- **`VK_EXT_map_memory_placed` is present.** I had written this off as Mesa-only, which is why
+  VKtory's mechanism looked unreachable. It is here. GPU memory can be mapped at a host address
+  we choose.
+- Also present: `VK_EXT_pageable_device_local_memory`, `VK_EXT_memory_budget`,
+  `VK_EXT_memory_priority`, `VK_KHR_buffer_device_address`, `VK_EXT_descriptor_indexing`.
+  Absent: `VK_EXT_import_memory_from_fd` (Android-facing; irrelevant), `VK_NV_coherent_host_memory`.
+  `VK_KHR_external_memory_capabilities` shows as absent because it is an *instance* extension and
+  the probe listed device extensions — not a finding.
+
+**Foreign handle types for a sampled image:** opaque fd yes/importable, dma-buf yes/importable,
+host allocation yes/importable, host mapped foreign no. All three routes we need are open.
+
+**Heaps and types:** #0 12,227 MB device-local; #1 96,454 MB system; #2 246 MB device-local
+*and* visible-coherent. Type #2 is system visible-coherent (write-combined), **#3 is system
+visible-coherent-cached** — the 25–28 GB/s class VKtory measured, which is where anything the
+CPU touches should live.
+
+**What this means for the plan:** the architecture in this file is no longer speculative at the
+API level. One pool in host RAM at the title's addresses, sampled by the card, with a VRAM cache
+for hot resources, is expressible on this driver today. What remains unproven is the last
+centimetre — that pixels sampled through such an import are *correct* — and the fault economics.
+The next spike does both.
 
 Two corrections to the recipe this file replaces, both of which would have cost days:
 

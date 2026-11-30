@@ -1,0 +1,6 @@
+# Local notes and spike binaries; the machine's own state is not part of the project.
+SUDO.md
+spike/uma-probe
+spike/alias-probe
+*.o
+a.out
