@@ -160,6 +160,17 @@ heaps' records and the waits around them. **The remaining ~45 ms is not attribut
 ordinary log at all** - reaching it needs instrumentation, which means a rebuild, which the
 reference line is not for.
 
+**Where that 132 ns a step comes from, read off the reference's own source.** `flush_all` in
+`victory-gpu/src/host.rs` keeps a list of refreshes and, for each one on the path it took, calls
+`Shadow::nothing_new`, which does a bounds check, two atomic loads, sometimes a mutex, and **one
+write-watch asking of its own** through `watch::nothing_new_single`. A batched form exists —
+`shadow::nothing_new_all`, behind `VICTORY_NEW_BATCH` — and **defaults off** (`is_some_and(|v| v == "1")`)
+while the surrounding `VICTORY_LIGHT_REFRESH` defaults on, and the launcher sets neither. So the cost is
+a per-copy kernel asking, and our own measurement of one such asking is 304 ns (`crates/submit`,
+`--example asking`), which is the same order as the 132 ns the run implies. Our layer has no option
+here: it asks once about the frame and reads the answers, because asking per thing is what this title's
+volume makes expensive.
+
 **What the 9.5 ms actually was, separated on this machine.** Walking 8,947 items eight times and
 checking one flag each time costs **0.020 ms** - **0.2% of it** (`crates/submit`, `--example shape`).
 The remaining 9.47 ms is about **132 ns a step** of work done *per step*: locks, driver calls,

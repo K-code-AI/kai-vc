@@ -69,6 +69,10 @@ dependencies = [
 [[package]]
 name = "submit"
 version = "0.1.0"
+dependencies = [
+ "pool",
+ "watch",
+]
 
 [[package]]
 name = "watch"

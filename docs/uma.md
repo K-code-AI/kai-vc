@@ -103,11 +103,37 @@ is that shape however cheap each iteration looks.
 `crates/watch` has both mechanisms, and the choice is by cost, not fashion:
 
 - **`scan::Scan`** — `WP_ASYNC | WP_UNPOPULATED`, armed without the pages being resident, answered by
-  reading `/proc/self/pagemap` bit 57 for whatever range a frame touched. ~308 ns a page: a 64 MB
-  texture is 32 pages, about 10 µs to ask. `take(range)` reports and re-arms in one call.
+  reading `/proc/self/pagemap` bit 57 for whatever range a frame touched. **Asking is 304 ns a page**,
+  huge-backed or not: a 64 MB texture is 32 pages, about 10 µs to ask. `take(range)` reports and
+  re-arms in one call.
 - **`Watch`** — blocking write-protect with a monitor thread, returning page addresses as they are
   written. 20 µs per write. For things written rarely, where an event stream is worth more than a
   poll.
+
+**Re-arming is the expensive half, and its price is the page table, not the range.** `arm()` is
+`UFFDIO_WRITEPROTECT`; `crates/submit --example arm` measured it by size on a 2 GB pool of which
+1,058 MB were backed by 2 MB pages:
+
+| asked about | ns a call | ns a 2 MB page |
+|---|---|---|
+| 1 page | 232 | 232 |
+| 32 pages, 64 MB | 950 | 30 |
+| 512 pages, 1,024 MB | 12,646 | **25** |
+| 576 pages, 1,152 MB | 388,548 | 675 |
+| 1,024 pages, 2,048 MB | 10,181,604 | **9,943** |
+
+Flat near 25 ns a page while the range is huge-backed, then a 400× cliff **exactly where this pool's
+huge pages ran out** — past it the kernel re-protects 4 KB entries, 512 of them for every 2 MB. Two
+consequences, both load-bearing:
+
+- Re-arming a whole 10 GB pool every frame is either **0.13 ms or 51 ms**, decided entirely by whether
+  the range is huge. The asking is 1.6 ms either way, so the scan stays cheap and the re-arm is what
+  has to be budgeted.
+- **The curve is the pool's health check.** Where `ns a page` sits near 25 the range is huge; where it
+  climbs the range is 4 KB-backed and the pool has failed at the one thing it exists to promise.
+  `pool::Pool::huge_bytes_in_place()` says how much is backed; the curve says what that is worth. It
+  also says the current pool is not there: **1,058 of 2,048 MB**, so THP alone does not do it and
+  `vm.nr_hugepages` is 0 on this machine.
 
 Scanning a page is sixty-odd times cheaper than taking one fault on it, so the scan is the default.
 Nobody scans a whole 10 GB pool: that is 1.6 ms a frame.

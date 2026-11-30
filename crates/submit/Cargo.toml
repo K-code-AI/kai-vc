@@ -4,3 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Submission bookkeeping that costs what changed, not what exists."
+
+[dependencies]
+pool = { path = "../pool" }
+watch = { path = "../watch" }
