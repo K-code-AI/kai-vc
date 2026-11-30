@@ -33,14 +33,17 @@ rather than from a guess. They are what `crates/xmem` is built to answer.
   pages, and it **lowers the limit the title is told** rather than raising our free RAM: a title that
   handed 4 GB back expects 4 GB less. Refusing a transfer that would push the limit under the
   current use is the safe answer; allowing one makes every later allocation fail.
-- **Residency has a signal beyond CPU writes.** VIctory-xmem added pages "the card was shown and the
-  CPU never touched" as promotion candidates, after the warm ones and inside the same budget: on an
-  RX 9070 that took paged title memory on the card from 3101 to 3871 MB and 41.1 to 41.4 fps, and to
-  4429 MB and 42.5 fps with more room. Their follow-up made the check cheap — only on wave ticks, in
-  a single pass over a page's views. Our `resident` decides from size, texels and locality and has no
-  "was bound for reading" input at all; `submit` records writes and nothing records reads. **That is
-  the missing input**, and it matters more here than there because our coherence cost depends on
-  knowing which of the two touched a page.
+- **"Bound and never touched by the CPU" is not a special case for us, and the reason is worth the
+  detail.** VIctory-xmem added it as its own promotion class because its policy is heat-based: heat
+  counts CPU writes, so card-only pages fell through it. Our `resident` model takes `bound` and
+  `write_period` as inputs, and a resource never written has `write_period = INFINITY`, which makes
+  the amortised refresh cost zero and lets the ordinary cost comparison decide - no new class, and no
+  threshold to tune. What their work exposed was a defect of ours: `note_bound` resolved bindings
+  through a map keyed by each resource's **base address**, while `note_written` walked the page table.
+  A bind names a *view*, and views start wherever the title's allocator put them - `base + 0x1000`, a
+  tile inside an atlas, an element offset - so the normal case marked nothing, and an entry nothing
+  ever bound is the one input that guarantees `PoolDirect` with an infinite payback. Binding now
+  walks the page table as writes do, and covers every resource a range spans.
 
 ## What the title asks a loader for, read out of its image
 

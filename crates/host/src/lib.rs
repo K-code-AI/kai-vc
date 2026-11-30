@@ -131,7 +131,7 @@ impl Host {
 	pub fn bind(&mut self, addr: usize, len: usize) {
 		let start = Instant::now();
 		self.bound += 1;
-		self.resident.note_bound(addr);
+		self.resident.note_bound(addr, len);
 		if let Some(scan) = self.watch.as_ref() {
 			// take, not dirty: asking without re-arming leaves every written page unprotected and
 			// therefore reported again on every later frame, which would tell residency that a page

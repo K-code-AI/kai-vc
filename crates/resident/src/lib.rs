@@ -274,12 +274,35 @@ impl Residency {
 		self.cover(addr, bytes, Some(index));
 	}
 
-	/// The card bound this resource in a command list. The only honest signal that it is sampled.
-	pub fn note_bound(&mut self, addr: usize) {
-		if let Some(&index) = self.by_addr.get(&addr) {
-			let entry = &mut self.entries[index as usize];
-			entry.bound_age = 0;
-			entry.touched = true;
+	/// The card bound this range in a command list. The only honest signal that it is sampled.
+	///
+	/// Resolution goes through the page table rather than an address match, for the same reason
+	/// `note_written` always has. A bind names a *view*, and a view starts wherever the title's
+	/// allocator put it: a constant buffer bound at `base + 0x1000`, one descriptor per tile inside
+	/// an atlas, a structured buffer at an element offset. An exact lookup marks none of those, and
+	/// an entry nothing bound is the one case `decide` sends to `PoolDirect` with an infinite
+	/// payback - so a hot resource would sit in the pool for the rest of the session while the frame
+	/// line cheerfully reported it as unbound.
+	pub fn note_bound(&mut self, addr: usize, len: usize) {
+		if len == 0 {
+			return;
+		}
+		let page = self.page;
+		let mut at = addr & !(page - 1);
+		let end = (addr + len).next_multiple_of(page);
+		// Consecutive pages of one resource are the common case by a wide margin - a texture's
+		// pages run together - so the last index seen is enough to avoid re-marking it.
+		let mut last = u32::MAX;
+		while at < end {
+			if let Some(index) = self.owner(at) {
+				if index != last {
+					let entry = &mut self.entries[index as usize];
+					entry.bound_age = 0;
+					entry.touched = true;
+					last = index;
+				}
+			}
+			at += page;
 		}
 	}
 
@@ -480,16 +503,50 @@ mod tests {
 	}
 
 	#[test]
+	fn a_bind_at_an_offset_still_marks_its_resource() {
+		// The case an address match loses, and it is the normal case: a bind names a view, and the
+		// title's allocator put that view partway into the resource. Marking nothing here makes the
+		// entry look unsampled, which is the one input that guarantees PoolDirect forever.
+		let base = 0;
+		let mut r = Residency::new(base, 64 * MB, pool::HUGE, Model::default());
+		r.register(base, 4 * MB, 1 << 20, Locality::Scattered);
+		r.note_bound(base + 0x1000, 4096);
+		assert_eq!(r.end_frame().considered, 1, "an offset bind must still wake its resource");
+	}
+
+	#[test]
+	fn a_bind_across_a_boundary_marks_every_resource_it_covers() {
+		let base = 0;
+		let mut r = Residency::new(base, 64 * MB, pool::HUGE, Model::default());
+		r.register(base, 4 * MB, 1 << 19, Locality::Scattered);
+		r.register(base + 4 * MB, 4 * MB, 1 << 19, Locality::Scattered);
+		// One bind over the seam between them: a descriptor range, or one draw that reads both.
+		r.note_bound(base + 2 * MB, 4 * MB);
+		assert_eq!(r.end_frame().considered, 2, "the bind covers two resources and sampled both");
+	}
+
+	#[test]
+	fn a_bind_over_nothing_registered_is_ignored() {
+		let base = 0;
+		let mut r = Residency::new(base, 64 * MB, pool::HUGE, Model::default());
+		r.register(base, 4 * MB, 1 << 20, Locality::Scattered);
+		// Memory the layer knows about as pool but not as a resource: nothing to reconsider, and
+		// certainly nothing to wake every entry for.
+		r.note_bound(base + 32 * MB, 2 * MB);
+		assert_eq!(r.end_frame().considered, 0);
+	}
+
+	#[test]
 	fn a_move_needs_the_decision_to_hold() {
 		let base = 0;
 		let mut r = Residency::new(base, 64 * MB, pool::HUGE, Model::default());
 		// Scattered, bound every frame, never written: the clearest case for a device-local copy.
 		r.register(base, 4 * MB, 1 << 20, Locality::Scattered);
 		for _ in 0..HYSTERESIS_FRAMES - 1 {
-			r.note_bound(base);
+			r.note_bound(base, 4 * MB);
 			assert!(r.end_frame().moves.is_empty(), "moving before the decision has held is churn");
 		}
-		r.note_bound(base);
+		r.note_bound(base, 4 * MB);
 		let report = r.end_frame();
 		assert_eq!(
 			report.moves,
