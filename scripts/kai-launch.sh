@@ -129,6 +129,23 @@ SET_DEFAULTS=(
   # `hitches` row of the verdict is the judge. `--set VICTORY_PIPELINE_WORKERS=10`
   # is the default back.
   VICTORY_PIPELINE_WORKERS=14
+  # A bounded wait instead of no wait. This file's own earlier change made a draw
+  # give up on an unmade pipeline at once, because with priorities refused a
+  # waiting draw mostly waited for a worker Wine would not boost - 500 ms spent
+  # for nothing. `wait_budget` in make.rs does exactly that: nothing where
+  # priorities cannot be raised. Upstream pull request 3819 changes the
+  # arithmetic without changing that reasoning: the tree's numbers say a wait
+  # under 5 s usually does get its pipeline, so the waste is not the waiting, it
+  # is the same pipeline charging the frame's shared budget again next frame.
+  # So: 50 ms a frame, and no more than 100 ms per pipeline over the whole run,
+  # after which its draws drop at once while the workers build it. Their tested
+  # pair, on Linux + Proton with the Series S profile at 720p - this machine's
+  # configuration - where before it, frame lines ran to 32.4 s at world entry with
+  # `dropped 466 (573 being made)`; our last run's worst frames read 0.3 fps with
+  # 457 pipelines being made. Two things to read in the log afterwards: `not
+  # drawn` should fall, and `hitches` must not grow. `--set
+  # VICTORY_PIPELINE_WAIT_MS=0` is the give-up-at-once way back.
+  VICTORY_PIPELINE_WAIT_MS=50 VICTORY_PIPELINE_WAIT_ONCE_MS=100
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
   VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
   VICTORY_GUARD_REST=50000

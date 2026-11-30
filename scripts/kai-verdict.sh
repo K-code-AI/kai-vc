@@ -198,6 +198,12 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   # MB said otherwise.
   _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
     | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  # Pipelines that used up their whole-run wait cap. After it a pipeline's draws
+  # drop at once while the workers build it, so this number and `not drawn` belong
+  # read together: the cap is what stops one slow pipeline charging the frame's
+  # shared budget again every frame (upstream pull request 3819).
+  _wo=$(grep -a "once-wait is spent" "$tmp" | tail -1 | grep -oE "n=[0-9]+" | head -1 || true)
+  [ -n "${_wo:-}" ] && echo "  waits    : ${_wo} pipelines had their whole-run wait cap spent (after it their draws drop at once; read with 'not drawn')"
   # How many threads were making pipelines. The code's default is two thirds of
   # the logical processors; this machine's launcher asks for fourteen of sixteen,
   # because the 0.3 fps frames are translation waits with hundreds of pipelines
