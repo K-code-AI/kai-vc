@@ -1293,7 +1293,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // 2,121 draws waited on pipelines being made. So: any frame generation at
     // all, or `VICTORY_WARMUP_PRELOAD=1` from a launcher that means it. The
     // mark keeps it to the once per build it always was.
-    let warming = std::env::var("VICTORY_WARMUP_PRELOAD").is_ok_and(|v| v.trim() == "1");
+    // Either channel, because they are not the same one: the environment for a
+    // `--set` or a shell, and the settings map for the file, whose keys are
+    // composed here and only put into the environment further down - after
+    // which an env-only test cannot see them. `victory play` also drops every
+    // VICTORY_* variable that is not a kept path, so a launcher that exports
+    // instead of writing the file is speaking to nobody.
+    let asked = |k: &str| {
+        std::env::var(k).is_ok_and(|v| v.trim() == "1") || s.get(k).is_some_and(|v| v.trim() == "1")
+    };
+    let warming = asked("VICTORY_WARMUP_PRELOAD");
     if !s.contains_key("VICTORY_WARMUP_RESTART")
         && (warming || s.contains_key("VICTORY_FRAMEGEN"))
         && let Some(mark) = warmup_mark(&home, &program)

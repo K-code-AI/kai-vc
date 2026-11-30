@@ -79,6 +79,33 @@ WANT_SETTINGS=(
   VICTORY_MENU_FPS=30
 )
 
+# The switches, in the same file, because the environment is not a channel:
+# `victory play` rebuilds the environment before it starts the title - it drops
+# every VICTORY_* variable that is not a kept path (KEPT, play.rs:147: home,
+# adapter, config, the cache dirs, the log, the pad settings) and sets the ones
+# it composed from the defaults, the arguments, `--set` and this file. So a
+# switch exported by a launcher, or by Lutris, is deleted on the way in: the
+# `VICTORY_BUFFER_POOL=1` and `VICTORY_MOUSE_CAPTURE=1` in the Lutris entry have
+# never reached the game, and neither did the first version of this script.
+WANT_SWITCHES=(VICTORY_WARMUP_PRELOAD=1)
+
+own_switches() {
+  local pair k now changed=()
+  [ -n "${LEAN:-}" ] && WANT_SWITCHES+=(VICTORY_WINDOW_GROW=1)
+  for pair in "${WANT_SWITCHES[@]}"; do
+    k=${pair%%=*}
+    now=$(grep -a "^$k=" "$SETTINGS" 2>/dev/null | tail -1 | cut -d= -f2-)
+    [ "$now" = "${pair#*=}" ] || changed+=("${k#VICTORY_}: ${now:-unset} -> ${pair#*=}")
+  done
+  if [ ${#changed[@]} -eq 0 ]; then return 0; fi
+  {
+    grep -avE "^(VICTORY_WARMUP_PRELOAD|VICTORY_WINDOW_GROW)=" "$SETTINGS" 2>/dev/null
+    printf '%s\n' "${WANT_SWITCHES[@]}"
+  } > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+  say "switches : written to the settings file, since play() drops them from the environment:"
+  for pair in "${changed[@]}"; do say "             $pair"; done
+}
+
 own_settings() {
   # 720p inside Series S is what the console renders, so that is the default:
   # the aim is 30 frames the machine drew at its own internal size. `--fast`
@@ -292,7 +319,7 @@ if ! card_free; then
   exit 1
 fi
 
-[ -n "${KEEP_SETTINGS:-}" ] || own_settings
+if [ -z "${KEEP_SETTINGS:-}" ]; then own_settings; own_switches; fi
 
 started=$(date +%s)
 say "starting : $w $EXE ${args[*]}"
@@ -305,8 +332,10 @@ export WINEPREFIX="$PREFIX"
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEDLLOVERRIDES="d3d12=n,b;d3d12core=n,b;dxgi=n,b;nvapi64=n,b;nvofapi64=n,b"
 export DXVK_ENABLE_NVAPI=1
-export VICTORY_BUFFER_POOL=${VICTORY_BUFFER_POOL:-1}
-export VICTORY_MOUSE_CAPTURE=${VICTORY_MOUSE_CAPTURE:-1}
+# Not exported, because play() would delete them: the two VICTORY_* variables
+# the Lutris entry carried live in the environment for months without effect.
+# They are left alone rather than moved into the settings file, since every run
+# so far has gone without them and nothing says the game prefers them on.
 export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}
 export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-12000000000}
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
@@ -319,8 +348,6 @@ export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP
 if [ -n "${WARMUP:-}" ]; then
   export VICTORY_WARMUP_RESTART="$WARMUP"
   say "warm-up  : the layer plays $WARMUP s, then restarts into what it made."
-else
-  export VICTORY_WARMUP_PRELOAD=${VICTORY_WARMUP_PRELOAD:-1}
 fi
 # Upstream's #2910: a window over title memory covers only the 4 MiB block it
 # was made for and grows when more is asked for (`VICTORY_WINDOW_GROW`, off by
