@@ -198,6 +198,12 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   # MB said otherwise.
   _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
     | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  # How many threads were making pipelines. The code's default is two thirds of
+  # the logical processors; this machine's launcher asks for fourteen of sixteen,
+  # because the 0.3 fps frames are translation waits with hundreds of pipelines
+  # in flight and the compile memory gate was not holding anything back.
+  _pw=$(grep -aoE "pipeline workers workers=[0-9]+" "$tmp" | head -1 | grep -oE "[0-9]+$" || true)
+  [ -n "${_pw:-}" ] && echo "  workers  : ${_pw} threads making pipelines (the run's own line; this launcher asks for 14)"
   # What the texture queue said about room, and how often a copy went ahead
   # although there was none. `free in texture blocks` is every free byte of the
   # pool however scattered, and a block only goes back to the system when it is
