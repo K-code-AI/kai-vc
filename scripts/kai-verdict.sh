@@ -118,6 +118,12 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   echo "             of the copying back: ${_cmp}; ${_wait} ms standing in WaitForSingleObject"
   echo "  textures : ${_starve}; ${_due}. cool_fox's 8 GB runs: 1,163 frames, then 55, then 8"
   echo "             ${_mem}; ${_re}${_done:+; ${_done} slots found uploaded already since the start}"
+  # Receipt that the queue is not being fed slots with no work in it: with
+  # VICTORY_QUEUE_HOST_TEXTURES=0 the count grows, and a zero says the switch
+  # never reached the run (an environment variable is not a channel for a
+  # switch - it has to come from the launcher or the settings file).
+  _left=$(grep -aoE '[0-9]+ the host writes left out of the queue' "$tmp" | tail -1 | grep -oE '^[0-9]+' || true)
+  echo "             ${_left:-nothing} host writes left out of the queue${_left:+ (the switch is in force)}${_left:- - it is not, or nothing was queued}"
   echo "             (with the card near idle, the time is ours: no resolution or"
   echo "             DLSS change reaches it. Baseline 166bcabc: 51.3 / 27.3 / 17.8 / 3.9)"
 

@@ -85,12 +85,23 @@ ARGS_DEFAULT=(play --series-s --fps 30 --dlss quality)
 #       such as exposure, came back stale (upstream's run xd-wcnoback, and the
 #       comment on wc_no_back_min), while most of the saving is in a few ranges
 #       of hundreds of MB.
+#   QUEUE_HOST_TEXTURES=0        the texture queue's own documented crowding:
+#       a view the host renders into is queued every frame, the pass takes it
+#       and finds nothing to bring up to date - it neither makes nor uploads
+#       anything - and the title writes such views into its tables again the
+#       next frame. Upstream measured 58,978 of the 90,699 slots a pass took in
+#       five seconds of a cutscene doing nothing (descriptor/host.rs, run
+#       coolfox-20261126-233017), and our own 2026-11-29 run carried a mean of
+#       4,570 uploaded slots re-examined against 1,206 due, the oldest due one
+#       waiting 14,983 frames. Off, those slots leave the queue as a buffer
+#       view's does, so a pass reaches the ones with work sooner.
 SET_DEFAULTS=(
   VICTORY_CARD_ROOM_FOR_TARGETS_MB=768
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
   VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
   VICTORY_GUARD_REST=50000
   VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
+  VICTORY_QUEUE_HOST_TEXTURES=0
 )
 # Their whole set, for `--fox`: the rest of what they run, including the ones
 # that change the picture (AMBIENT, HAIR) and the renderer-port work, which is
