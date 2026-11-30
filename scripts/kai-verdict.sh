@@ -130,6 +130,28 @@ _wait=$(grep -aoE '[0-9.]+ waiting for the card' "$tmp" | awk '{s+=$1} END {if(N
 # nothing - which is why FRONT_SIFT and FLUSH_SIFT are on now. Read this row
 # after any change to the copy or step path: it moves with them, and not with
 # resolution or DLSS.
+# The worst frames, and what else the log was saying at that moment. This turns
+# "median 14.6 fps, min 0.3" from a mystery into an answer: on 2026-11-29 the
+# three worst frames of the run - 0.3 and 0.4 fps, three seconds a frame - all
+# fell inside a Bink movie, with the log full of the depth-texture UAV warnings
+# that path makes, and nothing of the kind near the frames that mattered. A
+# hitch during a cutscene is a different problem from a hitch in the world, and
+# only the log around the frame says which it was.
+{
+  worst=$(grep -aoE "[0-9.]+ fps, [0-9.]+ ms/frame" "$tmp" | sed -E 's/^([0-9.]+) fps.*/\1/' | sort -g | head -3 | tr '\n' ' ')
+  if [ -n "${worst// /}" ]; then
+    echo "  hitches  : the slowest frames were ${worst}fps; what the log said around them:"
+    grep -aE "[0-9.]+ fps, [0-9.]+ ms/frame" "$tmp" | sed -E 's/^([^ ]+).*: ([0-9.]+) fps.*/\2 \1/' | sort -g | head -3 | while read -r fps when; do
+      from=$(date -u -d "${when} -10 seconds" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo "$when")
+      to=$(date -u -d "${when} +10 seconds" +%Y-%m-%dT%H:%M:%S 2>/dev/null || echo "$when")
+      said=$(sed 's/\x1b\[[0-9;]*m//g' "$tmp" | awk -v a="$from" -v b="$to" '$1>=a && $1<=b' \
+        | grep -avE 'ms/frame' | sed -E 's/^[^ ]+ +[A-Z]+ victory_[a-z]+:://; s/[0-9]+(\.[0-9]+)?/N/g' \
+        | cut -c1-46 | sort | uniq -c | sort -rn | head -3 | sed -E 's/^ *([0-9]+) /\1x /' | tr '\n' ';')
+      printf '             %s fps at %s: %s\n' "$fps" "${when:11:8}" "${said:-nothing else was logged}"
+    done
+  fi
+} 2>/dev/null || true
+
 # Whether the two sifts are actually running, read from the lines they print
 # when they do: they were asked for on 2026-11-29 after the step path turned out
 # to be the frame's biggest cost, and a run whose log has no `sifting` line at
