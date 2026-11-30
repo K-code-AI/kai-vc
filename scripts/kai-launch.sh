@@ -461,6 +461,18 @@ export DXVK_ENABLE_NVAPI=1
 # 0.5 GB of the card back, frames no slower (their #140, ~1 GB there). With a
 # desktop holding 10 of this card's 12 GB, half a gigabyte is not a rounding
 # error; it is also what the ~2 GB left has to cover the texture queue with.
+# vkd3d-proton's own cache of translated shaders goes, by default, wherever the
+# process was started from - here the game folder, where a 4 MB
+# `vkd3d-proton.cache` had settled beside the title's files. cool_fox gives it a
+# folder of its own next to ours; so does this, which also means it survives a
+# changed working directory and can be looked at. The path is a Windows one
+# because vkd3d runs inside Wine: the prefix maps Z: to the root.
+VKD3D_CACHE_DIR=${VKD3D_CACHE_DIR:-${LOGS%/*}/vkd3d}
+GAME_DIR=${GAME_DIR:-$(dirname "${EXE:-/Data/Scarlet/game/victory.exe}")}
+mkdir -p "$VKD3D_CACHE_DIR" 2>/dev/null
+[ -f "$VKD3D_CACHE_DIR/vkd3d-proton.cache" ] || [ ! -f "$GAME_DIR/vkd3d-proton.cache" ] ||
+  cp -p "$GAME_DIR/vkd3d-proton.cache" "$VKD3D_CACHE_DIR/" 2>/dev/null
+export VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-"Z:${VKD3D_CACHE_DIR//\//\\}"}
 export VKD3D_CONFIG=${VKD3D_CONFIG:-no_upload_hvv}
 export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}
 export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-12000000000}
