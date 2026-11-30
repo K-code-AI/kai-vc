@@ -31,10 +31,21 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        // Upstream's own source, not anything taken out of a dump: the run of
+        // digits is the file's subject, a table of the offsets the title's
+        // hooked heap stores write, and upstream's tree carries it in this shape
+        // (28403581, 2026-11-28). Reformatted here, every future merge of that
+        // file would fight about it, so the check is told instead.
+        "crates/victory-loader/src/heap_sites/frame_users.rs",
+        "the offsets of the title's hooked heap stores as hex literals, from upstream 28403581: source whose digits are long, not embedded game data",
+    ),
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
