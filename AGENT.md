@@ -1,9 +1,9 @@
 ## Rules in force
 
-1. **Never launch the title, never allocate the GPU.** Our own process holds VRAM and tens of
-   GB of RAM; the owner is off while playing, so anything measured with the agent awake is
-   void. CPU-only work: logs, code, host tests, builds, CPU-only subcommands.
-2. **Never ask the owner to run an experiment.** They have no time to test. Make the ordinary
+1. **Don't launch the title, Limited GPU Availability.** Our own process holds VRAM and tens of
+   GB of RAM; the agent is off while playing, so anything measured with the agent awake is
+   void. CPU-only work: logs, code, host tests, builds, CPU-only subcommands. Or light GPU work.
+2. **Never ask the owner to run an experiment unless necessary.** They have no time to test everything. Make the ordinary
    log answer by itself — every change prints its own row in a normal run — so one ordinary
    play session answers several questions.
 3. **One variable per run**, and never mix a cache invalidation with a measurement run.
