@@ -120,6 +120,18 @@ SET_DEFAULTS=(
   VICTORY_GUARD_REST=50000
   VICTORY_WC_NO_BACK=1 VICTORY_WC_NO_BACK_MIN_KB=1024
   VICTORY_QUEUE_HOST_TEXTURES=0
+  # 16 MiB rather than their 64: finer blocks waste less of the card on the tail
+  # of a texture. One gap is known and left open on purpose: cool_fox later added
+  # a guard for the moment a pool piece goes away between the decision and the
+  # host texture being made (their d488c048, `pool::only_free_pieces`), without
+  # which neither a block nor a committed texture is made in its place. Their fix
+  # lands seven conflicts deep in the same path in a tree this far past the fork,
+  # and a half-merged texture path is not something to find out about from a
+  # screenshot. Our own run at 16 MiB went twenty minutes with nothing of the
+  # kind, and the byte-scaled spare blocks their review also asked for we already
+  # have (`spare_scale`). So: if textures turn up missing or blank, set
+  # VICTORY_TEXTURE_BLOCK_MB=64 before trying anything else - it leaves that
+  # path's regime, and it is what they ran before the smaller blocks.
   VICTORY_TEXTURE_BLOCK_MB=16
   VICTORY_FRONT_SIFT=1 VICTORY_FLUSH_SIFT=1
 )
