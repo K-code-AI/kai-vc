@@ -103,6 +103,36 @@ reserves address space for the title and maps its memory, so this authority exis
 huge-page backed, with fault accounting. Only the last centimetre — handing those bytes to a
 `sampler2D` — depends on A, B or C.
 
+## Proven on this machine, 2026-11-30 10:50
+
+`spike/uma-sample.c`, run in two modes. `plain` is the control: an ordinary device-local image
+through the same barriers, clear, copy-out and readback — because the first version of the test
+failed and only the control showed it was my byte order, not the driver. `import` is the same
+image living in an allocation the CPU made with `mmap`.
+
+**Result: one allocation, both sides, no copies.** The card cleared an image backed by our host
+memory and the copy-out was correct (65,536 of 65,536 words); then the CPU wrote a pattern into
+its own allocation and the card copied exactly that pattern out **with no upload in between**.
+
+What it took, and what the constraints are:
+
+- **Optimal tiling cannot be host-backed.** An optimal-tiling image asks for memory types `0x3`;
+  host allocations are offered in `0xc`. Empty intersection, so the driver will not put a
+  block-tiled texture in our RAM.
+- **Linear tiling with `SAMPLED` usage works**: requirements `0x1f`, intersected `0xc`, imported
+  at **type #3 — system, visible, coherent, cached**, the 25–28 GB/s class, non-dedicated.
+- So the architecture is necessarily **tiered**: hot textures stay optimal-tiling in VRAM at full
+  sampling speed, and the cold tail lives linear in host RAM where the CPU can reach it without a
+  copy. Not one pool for everything.
+- **The open cost is layout.** Console textures are block-tiled, so putting one in host RAM means
+  either sampling it linear — which the texture unit handles less well — or swizzling it on the
+  way in, which is the copy we are trying to delete. How much of the working set can live linear
+  without a swizzle is the next question, and it is measured, not argued.
+
+Still unproven, and next: that the **texture unit** (not just the copy engine) samples correctly
+and fast from such an image — a compute shader with `texelFetch` — and what a protection fault
+costs at pool scale.
+
 ## What UMA buys, stated honestly
 
 The reference run: **copies out 33.2 ms + copying back 18.4 ms = 51.6 ms**, against

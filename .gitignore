@@ -4,3 +4,4 @@ spike/uma-probe
 spike/alias-probe
 *.o
 a.out
+spike/uma-sample
