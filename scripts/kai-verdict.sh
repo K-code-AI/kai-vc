@@ -130,6 +130,19 @@ _wait=$(grep -aoE '[0-9.]+ waiting for the card' "$tmp" | awk '{s+=$1} END {if(N
 # nothing - which is why FRONT_SIFT and FLUSH_SIFT are on now. Read this row
 # after any change to the copy or step path: it moves with them, and not with
 # resolution or DLSS.
+# Whether the two sifts are actually running, read from the lines they print
+# when they do: they were asked for on 2026-11-29 after the step path turned out
+# to be the frame's biggest cost, and a run whose log has no `sifting` line at
+# all is a run where the refreshes stayed under the 256-a-flush threshold, or
+# where the switch did not reach it.
+# The guards' one lock, counted in the ordinary build for the first time on
+# 2026-11-29: cool_fox reworked it (their renderer port #6, 780 lines) because
+# their runs waited on it some 450 times a frame, 58-62 ms of all threads' time.
+# Whether that is this machine's problem was previously only askable of a
+# diagnostics build, which is not a build anyone plays with.
+_locks=$(grep -aoE '[0-9]+ for the guards' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.0f a-frame on average, worst %.0f - cool_fox reworked this lock at 450", s/NR, m; else printf "not counted (a build before the waits were counted)"}' || true)
+_sift=$( { grep -a "refreshes in front of submissions" "$tmp"; grep -a "refreshes among the steps per frame" "$tmp"; } \
+  | grep -aoE "[0-9.]+ ms sifting" | awk '{s+=$1; n++} END {if(n) printf "%.2f ms a-frame sifting, in %d of the per-frame lines", s/n, n; else printf "no sifting line - the refreshes stayed under 256 a flush, or the switch did not reach the run"}' || true)
 _steps=$(grep -aoE "[0-9.]+ in the lists' steps" "$tmp" | awk '{s+=$1} END {if(NR) printf "%.1f ms in the command lists'\'' steps", s/NR; else printf "not said"}' || true)
 _refr=$(grep -aoE "refreshes [0-9.]+ in [0-9]+ flushes of [0-9]+, [0-9]+ of them known" "$tmp" | awk '{r+=$2; f+=$4; gsub(/,/,"",$7); n+=$7; z+=$8} END {if(NR) printf "refreshes %.1f ms in %.0f flushes over %.0f steps, %.0f known to copy nothing", r/NR, f/NR, n/NR, z/NR; else printf "refreshes not told"}' || true)
 _mem=$(grep -aoE '[0-9]+ waiting for their memory' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d of them for want of memory (mean %.0f)", m, s/NR; else printf "-"}' || true)
@@ -139,6 +152,8 @@ _starve=$(grep -aoE 'written [0-9]+ frames ago' "$tmp" | awk '{s+=$2; if($2>m)m=
 _due=$(grep -aoE '[0-9]+ of them due' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d waiting at once (mean %.0f)", m, s/NR; else printf "-"}' || true)
 _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END {if(NR) printf "%.1f ms comparing %.0f MB", s/NR, b/NR; else printf "not told (a build before the comparing was timed)"}' || true)
   echo "  steps    : ${_steps}; ${_refr}"
+  echo "             ${_sift}"
+  echo "  locks    : ${_locks}"
   echo "  a frame  : preparing ${_pre} ms | copies out ${_cop} ms | copying back ${_bak} ms | on the card ${_crd} ms"
   echo "             of the copying back: ${_cmp}; ${_wait} ms standing in WaitForSingleObject"
   echo "  textures : ${_starve}; ${_due}. cool_fox's 8 GB runs: 1,163 frames, then 55, then 8"

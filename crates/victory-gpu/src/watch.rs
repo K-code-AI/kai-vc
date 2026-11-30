@@ -437,9 +437,36 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     got
 }
 
+/// The same, counted and not timed: one addition on a path that has just
+/// blocked on a lock anyway, so the ordinary build of this layer can say
+/// whether its title's threads queue behind the guards at all. cool_fox wrote
+/// their renderer port #6 for 450 such waits a frame (run best-1, Series S,
+/// 58-62 ms of all threads' time), and until now the question could only be
+/// asked of a diagnostics build - which costs frame rate on its own account, so
+/// it is not a build anyone plays with. `host.rs` prints these beside the
+/// preparing line; the time of each wait stays a diagnostics measurement.
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
+static WAITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(not(feature = "diagnostics"))]
+fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    WAITS[what].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     f()
+}
+
+/// [`WAITS`], counted, for the ordinary log: waits per frame, of all threads.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn lock_waits(frames: f64) -> String {
+    let of = |what: usize| WAITS[what].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    format!(
+        "{:.0} for ranges held, {:.0} to read the journal, {:.0} to note in it, {:.0} for the guards \
+         (a count only: their milliseconds are a diagnostics measurement, VICTORY_FAULT_UNLOCKED's too)",
+        of(0),
+        of(1),
+        of(2),
+        of(3)
+    )
 }
 
 /// [`WAITS`], taken, for the log: per frame.

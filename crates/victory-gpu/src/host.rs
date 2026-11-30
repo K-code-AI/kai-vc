@@ -11927,6 +11927,23 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    // Who waits for the write trackers' one lock, which is what cool_fox's
+    // renderer port #6 was written for (their run best-1, Series S: some 450
+    // waits a frame and 58-62 ms of all threads' time, 20 ms of it the
+    // refreshes' and the rest the title's own threads queued behind one
+    // another). Upstream has the same report - `watch::lock_waits` - behind
+    // `#[cfg(feature = "diagnostics")]`, so an ordinary run of this layer has
+    // never once said whether the title's threads queue behind that lock on
+    // this machine, which is the question a 780-line lock rework would have to
+    // be judged by. It is a handful of swaps and one line per report, so it
+    // goes into the log everyone produces - and into that one only, because
+    // reading the counters takes them, and a diagnostics run already prints
+    // them from `copystat::log`.
+    #[cfg(not(feature = "diagnostics"))]
+    tracing::info!(
+        "waits for the write trackers' locks per frame, all threads (number, time): {}",
+        crate::watch::lock_waits(frames)
+    );
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
