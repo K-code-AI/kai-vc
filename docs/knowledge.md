@@ -125,3 +125,23 @@ From the reference line, each measured on this machine or an upstream's with evi
 - Telling the title it has more memory: no evidence of benefit in steady play (see above).
 - Raising RAM ceilings: the reference line's pressure paths were already dormant because RAM
   was plentiful, so there was nothing there to win.
+
+## Where the reference line's host time goes, as far as its ordinary log says
+
+The frame line puts `preparing` at 62 ms per frame in the busy window, and the submitting
+thread's own line accounts for **17.0 ms of it**: 12.8 ms in the lists' steps, of which **9.5 ms
+is 8 flushes over 8,947 steps - and 8,606 of those steps are recorded as known to copy
+nothing**; 3.7 ms in copies and fills; 2.8 ms asking the write watch, 0.7 ms of it finding
+something to ask for; 0.5 ms for copies in the card's memory; 0.3 ms snapshots; about 0.6 ms in
+heaps' records and the waits around them. **The remaining ~45 ms is not attributed by the
+ordinary log at all** - reaching it needs instrumentation, which means a rebuild, which the
+reference line is not for.
+
+Two constraints fall out for our own layer, and they are the reason the log was worth reading
+before the code was written. A watch that costs 2.8 ms per frame on the reference's mechanism is
+the same job the measured `userfaultfd` write-protect does in 0.2 ms for the title's actual
+traffic, so the pool's watch is roughly fourteen times cheaper - but only if it is a watch on
+pages rather than an enumeration of tracked resources. And a frame that walks 8,947 tracked things
+to discover 96% of them need nothing spends 9.5 ms learning that; the design has to be driven by
+what changed, not by what exists. Our layer logs this breakdown from the first commit that
+renders, because the reference line could not answer the last 45 ms without a rebuild.
