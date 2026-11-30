@@ -95,21 +95,32 @@ def main():
           f"({PROMOTED:.0%} promoted, refreshed every {WRITE_PERIOD:.0f} frames)")
     print(f"host work on these kinds: {60.4:.1f} ms before, {host_ms:.2f} ms after")
 
-    # The frame, as the submitting thread sees it. preparing is untouched here on purpose: it is a
-    # separate piece of work with its own 62 ms, and pretending the pool fixes it would be the kind
-    # of arithmetic that gets a project into trouble.
-    print()
+    # The frame, as the submitting thread sees it. Copies and textures are INSIDE preparing - the
+    # reference's emitter says so, "(cpu preparing: copies ..., textures ...; gpu on the GPU; back)",
+    # and its own comment reads "Of the preparing: title memory copies ... and texture ...". Adding
+    # them to preparing as well counts them twice: that is what the first version of this budget did,
+    # and it is why it reported 122.7 ms for a frame the log measured at 11.9 fps. Host work is
+    # preparing plus copying back, and the check below converts it back to fps to catch the mistake
+    # if anyone reintroduces it.
+    inside = sum(ms for name, ms, _, _ in KINDS if name != "copying back")
+    preparing_other = PREPARING_MS - inside
+    before = PREPARING_MS + dict((n, m) for n, m, _, _ in KINDS)["copying back"]
+    after = preparing_other + host_ms
     print("the frame, submitting thread's serial work:")
-    for label, value in (("preparing", PREPARING_MS), ("boundary kinds after", host_ms),
-                         ("card", CARD_MS)):
-        print(f"  {label:<22} {value:>7.1f} ms")
-    serial = PREPARING_MS + host_ms
-    print(f"  {'host total after pool':<22} {serial:>7.1f} ms   against {PREPARING_MS + 60.4:.1f} ms before")
-    print(f"  {'fps if card hides':<22} {1000.0 / serial:>7.1f}      "
-          f"(card work {CARD_MS:.1f} ms overlaps the host's)")
+    print(f"  {'preparing, all of it':<24} {PREPARING_MS:>7.1f} ms   of which copies and textures "
+          f"{inside:.1f} ms, and {preparing_other:.1f} ms of everything else")
+    print(f"  {'copying back':<24} {dict((n, m) for n, m, _, _ in KINDS)['copying back']:>7.1f} ms")
+    print(f"  {'before the pool':<24} {before:>7.1f} ms   = {1000.0 / before:.1f} fps")
+    print(f"  {'after the pool':<24} {after:>7.1f} ms   = {1000.0 / after:.1f} fps")
+    print(f"  {'card, overlapping':<24} {CARD_MS:>7.1f} ms")
+    seen = 11.9
+    verdict = "consistent with the log" if abs(1000.0 / before - seen) / seen < 0.25 else \
+        "INCONSISTENT with the log's 11.9 fps median"
+    print(f"  check: {1000.0 / before:.1f} fps implied against {seen} fps measured in the log - {verdict}")
     print()
     print("what this does NOT settle:")
-    print("  - preparing is 62.3 ms of host code the pool does not touch, and it is the bigger half")
+    print(f"  - the {preparing_other:.1f} ms of preparing that is not copies is untouched here, and it")
+    print("    is now the biggest single thing left: is it ours to reduce, or the title's own work?")
     print("  - READBACK_BATCH is assumed; the log's own per-operation counts would replace it")
     print("  - PROMOTED and WRITE_PERIOD come from a model with assumed locality; the title's real")
     print("    access patterns are the measurement that turns this table from an estimate into a plan")

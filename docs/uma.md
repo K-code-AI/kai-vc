@@ -163,27 +163,49 @@ script names every assumption so a measurement can replace one without re-readin
 |---|---|---|---|
 | copies out | 35.6 ms, 60.3 MB | **0.37 ms** | 45 MB sampled where it lies; 15 MB copied once a second, not once a frame |
 | textures | 4.7 ms, 54.4 MB | **0.33 ms** | 41 MB in place, 14 MB refreshed on write |
-| copying back | 20.1 ms, 0.89 MB | **0.64 ms** | that 20.1 ms was *discovery*, not transfer - 375 MB compared to return about 1 MB. We build the submission, so we know what it wrote and compare nothing |
+| copying back | 20.1 ms, 0.89 MB | **0.64 ms, if inbound can be made to match outbound** | the log says it is not comparing (`comparing 0 MB`) and not waiting (`0 ms`) - it is the copy itself at 0.04 GB/s. Whether owning the mapping fixes that is unproven, and it is the number the frame turns on |
 | | **60.4 ms** | **1.34 ms** | boundary traffic 115.5 MB/frame → 28.7 MB |
 
-The frame's submitting thread then has `preparing` 62.3 ms plus 1.34 ms of boundary work instead of
-122.7 ms: **15.7 fps, with the card's 22.6 ms overlapping the host's.** So the pool does what it was
-built for - it removes 98% of the boundary work - and **`preparing` becomes 98% of what is left.**
-That is the arithmetic behind the standing claim that 30 fps needs both halves, stated as a share
-rather than a hunch.
+The categories nest, they do not add. The reference's emitter prints
+`(<cpu> preparing: copies …, textures …; <gpu> on the GPU; <back>)` and its comment reads "Of the
+preparing: title memory copies … and texture …" - so copies and textures are **inside** `preparing`.
+Host serial work is therefore **82.4 ms**: preparing 62.3, of which copies and textures 40.3, plus
+copying back 20.1. That converts to **12.1 fps against the 11.9 fps the log measured**, and
+`spike/kind-table.py` now performs that conversion on every window as a guard - an earlier version of
+this budget added the copies to `preparing` as well, reached 122.7 ms, and described a frame that
+could not have run at the fps its own log reported.
+
+With the copies and textures sampled where they lie, and readback carried by what the submission wrote
+instead of by discovery, the submitting thread keeps **22.0 ms of preparing that was never a copy,
+plus 1.3 ms** - **23.3 ms, or 42.8 fps, before the card's 22.6 ms, which overlaps.** The first time
+the arithmetic clears the bar. It also moves the standing claim: **30 fps does not obviously need
+`preparing` rewritten, because most of `preparing` was the copies** - 40.3 ms of its 62.3.
+
+The bar is cleared only if readback moves at something like the outbound rate, and that is a real
+condition, not a footnote: the log's readback ran at **0.04 GB/s** (0.90 MB in 20.3 ms) while copies
+out ran at **1.39 GB/s**. If inbound stays at 0.04 GB/s, the same frame is **42.8 ms of host work -
+23.4 fps - and we do not clear it.** So the honest statement is a range, **23.4 to 42.8 fps**, with 30
+inside it, and which end we land on is the most valuable measurement left. In order, what remains:
+
+- the **22.0 ms of preparing that is not copies**, untouched by the pool and now the largest single
+  thing in the frame, and unknown because the reference's log attributes only 17 of its 62 ms;
+- **whether inbound traffic can run at anything like outbound**, which needs a few tens of MB of card
+  memory to measure and so cannot be measured while this agent's own process holds 10.2 GB of the card;
+- the locality and texel counts that turn `resident` from a model with assumed inputs into a measured one.
 
 Two things the table makes sharp rather than debatable:
 
-- **Readback was not what it looked like.** The reference finds what the card wrote by snapshotting
-  every declared range and comparing it afterwards: `victory-gpu/src/shadow.rs` records run 86 at
-  **7,024 declared ranges a frame and 375 MB compared after the card ran**, in 563 pieces, "51 ms of
-  snapshots and 35 ms of comparing, one thread, bound by one core's memory speed", with
-  `VICTORY_WIDE_BACK` - on by default - spreading it over threads. A later run spent 26 ms a frame
-  comparing and copied **1.0 MB** of it back. That is discovery cost, and the answer is not to batch
-  it but not to do it: our layer builds the submission, so it knows which resources were written, and
-  the kind costs 0.64 ms of transfer plus the one wait for the card that any readback pays. What is
-  still unknown is a question about the title rather than about us - how much of what the card writes
-  the title then reads on the CPU - and the first real traffic answers it.
+- **Readback is the open one, not the settled one.** An older run of the reference (run 86, quoted in
+  `victory-gpu/src/shadow.rs`) found what the card wrote by snapshotting every declared range and
+  comparing it afterwards - 7,024 ranges a frame and 375 MB compared, "51 ms of snapshots and 35 ms of
+  comparing, one thread, bound by one core's memory speed" - and a later run spent 26 ms comparing to
+  copy 1.0 MB back. In the build we measured, `VICTORY_WIDE_BACK` has since spread that over threads
+  and the frame line reports **`comparing 0 MB` and `waiting for the card 0 ms` on every frame**, so
+  the 20.3 ms is the copy itself: **0.90 MB at 0.04 GB/s**, against 1.39 GB/s going the other way. Our
+  layer will not compare either, since it builds the submission and knows what it wrote - but that
+  removes the comparing, which this build already did, and not the 44 MB/s. **Why inbound is a
+  thirtieth of outbound is unexplained, needs a card allocation to measure, and decides whether the
+  frame is 23.4 or 42.8 fps.**
 - **Promotion only pays when writes are rare, exactly as the cost model insists.** At 25% promoted,
   a refresh every 30 frames costs 1.34 ms a frame; the same promotion with those resources rewritten
   *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
@@ -197,15 +219,22 @@ Two things the table makes sharp rather than debatable:
 - The scatter measurement is a full permutation, harsher than real sampling, which has screen-space
   coherence. A real title sits between 2.4× and 16×, so **locality has to be estimated per resource
   kind from real traffic**, not assumed.
-- Reference frame at 12.3 fps median: `preparing` 62 ms, copies out 35.6 ms, copying back 20.1 ms, on
-  the card 22.6 ms. Those categories overlap and do not sum. **Deleting every copy reaches about 19–20
-  fps; 30 fps needs `preparing` as well.**
+- Reference frame, busy window at 11.9 fps median: `preparing` 62.3 ms - copies 35.6 and textures 4.7
+  **inside** it - copying back 20.3, on the card 22.8, which overlaps. Host work is preparing plus
+  copying back: **82.4 ms, which is 12.1 fps, and the log says 11.9.** Deleting the copies leaves
+  **23.4 to 42.8 fps**, depending on whether inbound readback can run at anything like the outbound
+  rate, so the bar is within reach without rewriting the rest of `preparing`. The line this replaces -
+  "deleting every copy reaches 19–20 fps; 30 fps needs `preparing` as well" - came from adding nested
+  categories twice, and is withdrawn.
 
 ## Open
 
-1. **Locality per resource kind**, measured from the title's real access patterns rather than from a
+1. **The inbound rate.** Readback ran at 0.04 GB/s against 1.39 GB/s going out, and the difference
+   between those two numbers is the difference between clearing 30 fps and not. It needs a card
+   allocation to measure, so it waits for a run with this agent shut down.
+2. **Locality per resource kind**, measured from the title's real access patterns rather than from a
    synthetic scramble.
-2. **Texel counts per resource.** `resident` takes them as an argument and the tests assume 4 bytes
+3. **Texel counts per resource.** `resident` takes them as an argument and the tests assume 4 bytes
    per texel; the host must pass the real number from the format.
 3. **The host layer above pool + gpu + watch**: answering the title's calls without reproducing
    `preparing`, and a per-frame attribution line in the ordinary log from the first commit that

@@ -88,10 +88,29 @@ def report(label, window):
             print(f"      {'readback rate':<12} {moved / busy_ms * 1000.0 / 1000.0:8.2f} GB/s"
                   f" while not waiting ({moved:.2f} MB in {busy_ms:.2f} ms)")
     card = totals["on card ms"]
-    host = totals["preparing ms"] + totals["copies ms"] + totals["textures ms"] + totals["back ms"]
+    # Copies and textures are INSIDE preparing. The emitter says it directly - "(cpu preparing:
+    # copies ..., textures ...; gpu on the GPU; back)" - and host.rs's own comment reads "Of the
+    # preparing: title memory copies ... and texture ...". An earlier version of this script added
+    # them to preparing as well, which counted them twice and reported 122.8 ms of host work for a
+    # frame the log says ran at 11.9 fps. Host work is preparing plus copying back.
+    host = totals["preparing ms"] + totals["back ms"]
+    inside = totals["copies ms"] + totals["textures ms"]
     if card + host > 0:
-        print(f"      host {host:.1f} ms vs card {card:.1f} ms per frame -> "
-              f"{host / (host + card) * 100.0:.0f}% of the frame is spent outside the card")
+        print(f"      host {host:.1f} ms (preparing {totals['preparing ms']:.1f}, of which copies and "
+              f"textures {inside:.1f}, plus copying back {totals['back ms']:.1f}) vs card "
+              f"{card:.1f} ms -> {host / (host + card) * 100.0:.0f}% of the frame outside the card")
+    # The guard against this class of mistake: serial host work converted to fps should land near
+    # the fps the log actually reported. If it does not, the categories are being combined wrongly.
+    if host > 0:
+        seen = statistics.median(fps)
+        implied = 1000.0 / host
+        verdict = "consistent" if abs(implied - seen) / seen < 0.25 else "INCONSISTENT, check the categories"
+        print(f"      check        {implied:8.1f} fps implied by host work, log says {seen:.1f} - {verdict}")
+        # What the frame would cost with the boundary traffic deleted, which is the whole design bet
+        # and is worth seeing beside the frame it came from.
+        after = host - inside
+        print(f"      {'without them':<12} {after:8.1f} ms of host work left, {1000.0 / after:.1f} fps "
+              f"if the card still overlaps")
 
 
 def main(paths):

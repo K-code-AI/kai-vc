@@ -171,13 +171,16 @@ a per-copy kernel asking, and our own measurement of one such asking is 304 ns (
 here: it asks once about the frame and reads the answers, because asking per thing is what this title's
 volume makes expensive.
 
-**Copying back is discovery, not transfer.** `victory-gpu/src/shadow.rs` snapshots every range a
-submission declared and compares it after the card ran to find what came back. Run 86: **7,024 declared
-ranges a frame, 375 MB compared in 563 pieces, 51 ms of snapshots and 35 ms of comparing, one thread,
-bound by one core's memory speed.** `VICTORY_WIDE_BACK`, on by default, only spreads the same work over
-threads; a later run spent 26 ms a frame comparing and copied **1.0 MB** back. So this kind scales with
-what is looked at, not with what is returned - which is why 0.89 MB a frame cost 20 ms. A layer that
-built the submission knows what it wrote and pays nothing for finding out.
+**Copying back moves 0.90 MB in 20.3 ms - 0.04 GB/s, a thirtieth of the outbound rate.** The busy
+window of the 27-minute log gives it directly, and its own sub-fields say what it is not: **`comparing
+0 MB` and `waiting for the card 0 ms` for every frame of that run.** So in the build we measured, the
+time is neither comparing nor waiting - it is the copy itself, or the per-range work around it. An
+older run (86, quoted in `victory-gpu/src/shadow.rs`) did spend 51 ms of snapshots and 35 ms of
+comparing to return about 1 MB, and `VICTORY_WIDE_BACK` has since spread that over threads, which is
+probably why comparing reads zero now. Either way the question our layer has to answer is the same and
+it is not about discovery: **why does memory coming back move at 44 MB/s when memory going out moves at
+1.39 GB/s**, and can a layer that owns the mapping do better. That single number decides whether the
+frame lands at 23.4 or 42.8 fps (`docs/uma.md`).
 
 **What the 9.5 ms actually was, separated on this machine.** Walking 8,947 items eight times and
 checking one flag each time costs **0.020 ms** - **0.2% of it** (`crates/submit`, `--example shape`).
