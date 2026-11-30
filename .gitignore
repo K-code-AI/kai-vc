@@ -1,12 +1,14 @@
 # Local notes and spike binaries; the machine's own state is not part of the project.
 SUDO.md
-spike/uma-probe
-spike/alias-probe
 *.o
 a.out
-spike/uma-sample
-spike/uma-texel
-spike/*.spv
 /target
 crates/pool/examples/probe
 /target/
+
+# Everything built in spike/ is an artefact; only the sources belong in history. Listing the
+# sources rather than each binary means the next spike cannot be committed by accident.
+spike/*
+!spike/*.c
+!spike/*.comp
+!spike/*.py
