@@ -9,11 +9,21 @@ set -euo pipefail
 GAME="${1:-/Data/Scarlet/game}"
 DIST=/Data/Scarlet/kai/dist
 
-newest=$(ls -1d "$DIST"/kai-vc-*/ 2>/dev/null | while read -r d; do
-  [ -f "$d/victory.exe" ] && printf '%s %s\n' "$(stat -c %Y "$d/victory.exe")" "$d"
-done | sort -rn | head -1 | cut -d' ' -f2-)
+# The newest build, whether it is staged under dist or still in the build tree.
+# Reading only dist was a trap that ran for an evening: a build made and not
+# copied lands nowhere, the installer installs the newest STAGED file, says
+# "already the file in place", and the game folder keeps an older program than
+# the one that was just compiled - which is exactly how a test can prove nothing.
+newest=$( {
+  for d in "$DIST"/kai-vc-*/; do
+    [ -f "$d/victory.exe" ] && printf '%s %s\n' "$(stat -c %Y "$d/victory.exe")" "${d%/}"
+  done
+  for t in target/x86_64-pc-windows-msvc/release/victory.exe target/x86_64-pc-windows-msvc/diag/victory.exe; do
+    [ -f "$t" ] && printf '%s %s\n' "$(stat -c %Y "$t")" "$(dirname "$t")"
+  done
+} 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)
 
-[ -n "$newest" ] || { echo "no build under $DIST/kai-vc-*"; exit 1; }
+[ -n "$newest" ] || { echo "no build under $DIST/kai-vc-* or in target/"; exit 1; }
 
 src="$newest/victory.exe"
 dst="$GAME/victory.exe"
@@ -41,6 +51,15 @@ if [ -f "$dst" ]; then
   cp -p "$dst" "$bak"
   echo "kept the file you had: $bak"
   [ -z "$old_missing" ] || echo "  it was an older build: no$old_missing"
+fi
+
+# Which commit the program carries, asked of the program's own bytes: a build
+# from before the last commit and a build from after it differ by nothing a user
+# can see, and the log's `commit=` is the only thing that tells a run apart.
+head_sha=$(git -C "$(dirname "${BASH_SOURCE[0]}")/.." rev-parse --short HEAD 2>/dev/null || echo "")
+if [ -n "$head_sha" ] && [ "$(have "$head_sha" "$src")" -eq 0 ]; then
+  echo "note: this build does not carry HEAD ($head_sha): it was made from an earlier tree."
+  echo "      touch apps/victory/build.rs and rebuild if that is not what you meant."
 fi
 
 cp "$src" "$dst"
