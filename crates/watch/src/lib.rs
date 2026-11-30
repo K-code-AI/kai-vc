@@ -23,6 +23,8 @@
 //! from `linux/userfaultfd.h`. The numbers are `_IOWR(0xAA, n, struct)` on x86-64: direction 3 in
 //! bits 30-31, size in 16-29, type `0xAA` in 8-15, number in 0-7.
 
+pub mod scan;
+
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,8 +35,8 @@ const UFFD_API: u64 = 0xAA;
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 const UFFD_PAGEFAULT_FLAG_WRITE: u64 = 1 << 0;
 const UFFD_PAGEFAULT_FLAG_WP: u64 = 1 << 1;
-const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
-const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+pub(crate) const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+pub(crate) const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
 
 /// `_IOWR`/`_IO` as the kernel computes them, so the numbers below are derived and not typed.
 const fn ioc(dir: u64, size: u64, nr: u64) -> u64 {
@@ -51,23 +53,23 @@ const NR_REGISTER: u64 = 0;
 const NR_UNREGISTER: u64 = 1;
 const NR_WRITEPROTECT: u64 = 6;
 
-const UFFDIO_API: u64 = ioc(3, 24, NR_API);
-const UFFDIO_REGISTER: u64 = ioc(3, 32, NR_REGISTER);
+pub(crate) const UFFDIO_API: u64 = ioc(3, 24, NR_API);
+pub(crate) const UFFDIO_REGISTER: u64 = ioc(3, 32, NR_REGISTER);
 /// `_IOR`, not `_IO`: the kernel's header passes the range size, which is easy to get wrong and
 /// returns nothing useful when you do.
-const UFFDIO_UNREGISTER: u64 = ioc(2, 16, NR_UNREGISTER);
-const UFFDIO_WRITEPROTECT: u64 = ioc(3, 24, NR_WRITEPROTECT);
+pub(crate) const UFFDIO_UNREGISTER: u64 = ioc(2, 16, NR_UNREGISTER);
+pub(crate) const UFFDIO_WRITEPROTECT: u64 = ioc(3, 24, NR_WRITEPROTECT);
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct UffdioRange {
+pub(crate) struct UffdioRange {
 	start: u64,
 	len: u64,
 }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct UffdioApi {
+pub(crate) struct UffdioApi {
 	api: u64,
 	features: u64,
 	ioctls: u64,
@@ -75,7 +77,7 @@ struct UffdioApi {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct UffdioRegister {
+pub(crate) struct UffdioRegister {
 	range: UffdioRange,
 	mode: u64,
 	ioctls: u64,
@@ -83,12 +85,12 @@ struct UffdioRegister {
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct UffdioWriteProtect {
+pub(crate) struct UffdioWriteProtect {
 	range: UffdioRange,
 	mode: u64,
 }
 
-fn ioctl(fd: RawFd, request: u64, arg: &mut impl Sized) -> io::Result<()> {
+pub(crate) fn ioctl(fd: RawFd, request: u64, arg: &mut impl Sized) -> io::Result<()> {
 	let rc = unsafe { libc::ioctl(fd, request as libc::c_ulong, arg as *mut _ as *mut libc::c_void) };
 	if rc != 0 {
 		return Err(io::Error::last_os_error());
@@ -96,8 +98,13 @@ fn ioctl(fd: RawFd, request: u64, arg: &mut impl Sized) -> io::Result<()> {
 	Ok(())
 }
 
-/// Open a user fault descriptor. Shared by [`Watch::new`] and [`Watch::available`].
-fn open_uffd() -> io::Result<OwnedFd> {
+/// Open a user fault descriptor asking for `features`. Shared by [`Watch::new`], [`Watch::available`]
+/// and [`scan::Scan`].
+///
+/// Note what the kernel hands back: `api.features` is the set the kernel *offers*, not the set it
+/// granted from what we asked, so it cannot be used to confirm anything - see
+/// [`scan::Scan::new`], which confirms by writing a byte instead.
+pub(crate) fn open_uffd_with(features: u64) -> io::Result<OwnedFd> {
 	// O_NONBLOCK is deliberate: the monitor polls with a timeout instead of spinning, and can
 	// notice a shutdown without needing a signal to interrupt it.
 	let fd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK) };
@@ -105,9 +112,14 @@ fn open_uffd() -> io::Result<OwnedFd> {
 		return Err(io::Error::last_os_error());
 	}
 	let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-	let mut api = UffdioApi { api: UFFD_API, features: 0, ioctls: 0 };
+	let mut api = UffdioApi { api: UFFD_API, features, ioctls: 0 };
 	ioctl(fd.as_raw_fd(), UFFDIO_API, &mut api)?;
 	Ok(fd)
+}
+
+/// Open one asking for nothing in particular, which is all the blocking watch needs.
+fn open_uffd() -> io::Result<OwnedFd> {
+	open_uffd_with(0)
 }
 
 /// Can this process have the cheap watch at all? Checked by trying, because the answer is a

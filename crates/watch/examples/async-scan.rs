@@ -237,7 +237,6 @@ fn main() {
 		 if this is 0",
 		rescan, dirty_after_rearm
 	);
-	let frame = Duration::from_secs_f64(1.0 / 30.0);
 	let scan_per_page = each_read.as_nanos() as f64 / pages_2mb as f64;
 	println!(
 		"per page: async write {:.0} ns, blocking write 20461 ns, scan {scan_per_page:.0} ns. \
