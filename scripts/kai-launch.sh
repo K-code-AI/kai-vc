@@ -440,7 +440,9 @@ for pair in "${fox[@]}"; do
 done
 
 case "$mode" in
-  check) nice_note; card_note; exit 0 ;;
+  # card_note already ran above, for every mode: asking the driver twice
+  # printed the same warning twice, which reads like two different problems.
+  check) nice_note; exit 0 ;;
   verdict) do_verdict; exit 0 ;;
   warm) do_warm; exit 0 ;;
   desktop) do_desktop; exit 0 ;;
