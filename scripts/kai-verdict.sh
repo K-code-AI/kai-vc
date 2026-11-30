@@ -191,6 +191,14 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   [ -n "$_why" ] && echo "             on purpose, by reason: ${_why:0:150}"
   _sig=$(grep -aoE "the drops' own pipelines, since the start: .*" "$tmp" | tail -1 | sed -E 's/^[^:]+: //; s/, [0-9]+ others/ (+\1 others)/' || true)
   [ -n "$_sig" ] && echo "             the pipelines behind them: ${_sig:0:150}"
+  # What the card had for the run, from its own first memory line, and the most
+  # it ever held. Whether another program had taken the card is the first thing
+  # to know about a slow run and the least reliable thing to remember: it was
+  # assumed of the 2026-11-29 run, and the run's own budget of 11,466 of 12,227
+  # MB said otherwise.
+  _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
+    | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  echo "  card     : ${_mem}"
   echo "  steps    : ${_steps}; ${_refr}"
   echo "             ${_sift}"
   echo "  locks    : ${_locks}"
