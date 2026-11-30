@@ -52,6 +52,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pipes"
+version = "0.1.0"
+
+[[package]]
 name = "pool"
 version = "0.1.0"
 dependencies = [

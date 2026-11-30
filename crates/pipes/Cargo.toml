@@ -1,0 +1,6 @@
+[package]
+name = "pipes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pipeline lookups that cannot block the thread that is submitting."
