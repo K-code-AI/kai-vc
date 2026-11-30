@@ -148,6 +148,12 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
     DEFERRED.set(true);
 }
 
+/// Compiles put off since the start (the F2 explainer tells the draws they
+/// leave out from those whose shaders do not translate).
+pub(crate) fn put_off() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
+}
+
 /// Whether a compile on this thread was refused by the guard since the last
 /// call. A pipeline whose compile was refused so is not refused for good: it
 /// is made again later (`pipeline::make`).

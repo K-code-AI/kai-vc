@@ -225,6 +225,12 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    // A compile the memory guard put off gives the driver's E_OUTOFMEMORY but is no
+    // refusal: it is made again later. Counted here, a Linux run's 46 "failed
+    // 0x8007000e" pipelines were all put off for a commit floor (2026-11-29).
+    if crate::memguard::deferred() {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -284,7 +290,9 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    // Not a compile the memory guard put off: straight from the driver, the retry
+    // would make it past the guard while the PC is short of memory.
+    if !retry_on() || !lacks(code).is_empty() || crate::memguard::deferred() {
         return None;
     }
     let made = create();
@@ -322,5 +330,25 @@ pub(crate) fn summary(always: bool) {
             "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
             if reasons.is_empty() { "none" } else { &reasons }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A compile the memory guard put off is not counted as a refused pipeline
+    /// (it is made again later), nor retried past the guard; a refusal of the
+    /// driver's own is counted.
+    #[test]
+    fn a_compile_put_off_for_memory_is_no_failure() {
+        let error = crate::memguard::refusal();
+        let keys = || super::seen(|s| s.keys.len());
+        let before = keys();
+        crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+        super::failed("graphics", &[], &error, &[]);
+        assert_eq!(keys(), before, "put off: not recorded");
+        assert!(super::retry(&[], &[], || panic!("not made past the guard")).is_none());
+        assert!(crate::memguard::take_deferred());
+        super::failed("graphics", &[], &error, &[]);
+        assert!(keys() >= before.max(1), "the driver's own refusal is recorded");
     }
 }

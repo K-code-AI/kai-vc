@@ -186,7 +186,7 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
@@ -208,6 +208,7 @@ impl Counters {
             crate::draw::dropped_now(),
             recording,
             crate::draw::drawn(),
+            crate::memguard::put_off(),
         ])
     }
 
@@ -726,6 +727,8 @@ struct Sample {
     /// Pipelines being made, and draws a frame skipped for want of one.
     making: u64,
     dropped: f64,
+    /// Compiles the memory guard put off a frame: the draws skipped then wait for the PC's memory.
+    put_off: f64,
     /// Video memory in use and the budget, in GB.
     vram: f64,
     budget: f64,
@@ -785,7 +788,12 @@ fn advice(s: &Sample) -> Vec<String> {
             "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
         );
     }
-    if s.making == 0 && s.dropped >= 1.0 {
+    if s.making == 0 && s.dropped >= 1.0 && s.put_off > 0.0 {
+        add(
+            format!("NOTE: {:.0} DRAWS SKIPPED, NO MEMORY FOR THEIR SHADERS", s.dropped),
+            "CLOSE OTHER APPS, OR GIVE THE PC MORE SWAP OR PAGE FILE",
+        );
+    } else if s.making == 0 && s.dropped >= 1.0 {
         add(
             format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
             "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
@@ -877,6 +885,7 @@ impl Advisor {
             wait_ms: c[3] / 1e3,
             making: crate::pipeline::making(),
             dropped: c[8],
+            put_off: c[11],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
@@ -1081,13 +1090,15 @@ mod tests {
         assert!(busy[1].starts_with("LIMIT: 40 SHADERS") && busy[3].starts_with("ALSO: YOUR GPU") && busy[5].starts_with("ALSO: VIDEO MEMORY"), "{busy:?}");
         assert_eq!(busy.len(), ADVICE_LINES);
         let skipped = advice(&Sample { dropped: 47.0, ..base });
-        assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED"), "{skipped:?}");
+        assert!(skipped[3].starts_with("NOTE: 47 DRAWS SKIPPED") && skipped[3].contains("CONVERTED"), "{skipped:?}");
+        let short = advice(&Sample { dropped: 47.0, put_off: 0.5, ..base });
+        assert!(short[3].contains("NO MEMORY") && short[4].contains("SWAP"), "{short:?}");
         let capped = advice(&Sample { fps: 60.0, ms: 16.7, cap: 60.0, ..base });
         assert!(capped[1].contains("CAP"), "{capped:?}");
         let compiling = advice(&Sample { making: 247, gpu_ms: 39.0, ..base });
         assert!(compiling[1].starts_with("LIMIT: 247 SHADERS") && !compiling.iter().any(|l| l.contains("CPU")), "{compiling:?}");
         let first = FIRST_START.map(str::to_owned);
-        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
+        for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&short).chain(&capped).chain(&compiling).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }
