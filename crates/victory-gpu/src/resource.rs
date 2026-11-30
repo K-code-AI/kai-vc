@@ -2566,6 +2566,23 @@ fn face_headroom_bytes() -> u64 {
     })
 }
 
+/// What the idle sweep and slot eviction take off the card's use as room in
+/// the texture blocks: all their free bytes, as before, or with
+/// `VICTORY_ROOM_BY_BLOCKS=1` only the part that is room indeed
+/// (`crate::pool::texture_room_reusable`: empty blocks and the holes of
+/// blocks at least half held), so that freeing copies in sparse blocks no
+/// longer stops eviction while the card stays over budget (#3680). The
+/// room for new textures ([`room`]) keeps counting every free byte, since a
+/// new texture that fits a hole takes it.
+#[cfg(windows)]
+fn eviction_room() -> u64 {
+    if crate::asked_for!("VICTORY_ROOM_BY_BLOCKS") {
+        crate::pool::texture_room_reusable()
+    } else {
+        crate::pool::texture_room()
+    }
+}
+
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
 /// [`line_for`] it. An automatic frame-generation setting without an
@@ -2970,7 +2987,7 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+            let used = used.saturating_sub(eviction_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory);
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
@@ -3506,7 +3523,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let line_pct = (room_eff * 100 / budget.max(1)).clamp(50, 97);
             let high = high.min(line_pct);
             let low = low.min(high.saturating_sub(6).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
+            let used = used.saturating_sub(eviction_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);

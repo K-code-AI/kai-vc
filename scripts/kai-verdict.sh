@@ -198,6 +198,20 @@ _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END 
   # MB said otherwise.
   _mem=$(grep -aoE "the card's own [0-9]+ MB in use of a budget of [0-9]+ MB" "$tmp" \
     | awk '{u=$4+0; b=$12+0; if(u>peak)peak=u; if(!nb||b<nb)nb=b; n++} END {if(n) printf "%.0f MB budget (lowest seen), peaked at %.0f MB held, %d readings", nb, peak, n; else printf "not said"}' || true)
+  # What the texture queue said about room, and how often a copy went ahead
+  # although there was none. `free in texture blocks` is every free byte of the
+  # pool however scattered, and a block only goes back to the system when it is
+  # wholly empty, so that number can be largely bytes no eviction will ever get
+  # (upstream pull request 3754, `VICTORY_ROOM_BY_BLOCKS=1`, off here). The two
+  # figures together are what to compare between a run with it and one without.
+  _room=$(grep -ac "the texture queue's room" "$tmp" || true)
+  if [ "${_room:-0}" -gt 0 ]; then
+    grep -a "the texture queue's room" "$tmp" \
+      | sed -E 's/.*room: ([0-9]+) MB in use - ([0-9]+) MB free.*line of ([0-9]+) MB/\1 \2 \3/' \
+      | awk '{ if (NR == 1) { min = $2; max = $2 } else { if ($2 < min) min = $2; if ($2 > max) max = $2 } last = $1; line = $3 }
+              END { if (NR) printf "  room     : %d readings, %d-%d MB free in texture blocks (however scattered), last %d MB in use against a line of %d MB\n", NR, min, max, last, line }'
+    echo "             $(grep -ac 'although the card has' "$tmp" || true) copies went up to date although the card had no room"
+  fi
   # A pipeline-library save that could not take the old one's place. Under Wine a
   # rename over a file the previous run still has mapped is refused, so the run
   # before saved a newer library beside the old one and nobody read it: the
