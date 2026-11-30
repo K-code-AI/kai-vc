@@ -104,6 +104,38 @@ SET_FOX=(
 # p90 140 -> 114, once the limit allowed it. This machine has the group that
 # grants it (@gamemode - nice -10, /etc/security/limits.d/10-gamemode.conf) and
 # kaida is not in it; adding it is one command and a new session.
+# The card's memory, as this machine actually has it, not as DXGI says.
+#
+# The 22:09 run of 2026-11-29 was given a budget of 11,466 MB - the whole card -
+# and grew to 8,954 MB of it, while a local process (strata-host) was holding
+# 9,530 MB: DXGI's budget for one process does not subtract what another holds,
+# and on Linux nothing spills the overflow into the PC's memory the way Windows
+# does, so the run pays in stalls and the log calls it a slow copy. The layer
+# sizes the texture queue, the buffer copies and the render-target room from the
+# budget, so a budget that does not exist makes all three too big at once.
+#
+# So: ask the driver what is free, plan with that, and say so plainly when the
+# two disagree by more than a game's worth. `VICTORY_VRAM_BUDGET_MB` is clamped
+# to 2048 at least by the layer itself (host.rs vram_budget_cap), so below that
+# there is nothing to do but free the card.
+card_note() {
+  local total used free
+  read -r total used free < <(nvidia-smi --query-gpu=memory.total,memory.used,memory.free \
+    --format=csv,noheader,nounits 2>/dev/null | head -1 | tr ',' ' ')
+  [ -n "${free:-}" ] || { say "card       : nvidia-smi did not answer; the layer plans with the system's budget"; return 0; }
+  CARD_FREE=$free
+  if [ "$free" -ge 6000 ]; then
+    say "card       : ${free} MB free of ${total} - the layer's own budget is fine"
+    return 0
+  fi
+  local want=$((free - 512)); [ "$want" -lt 2048 ] && want=2048
+  CARD_BUDGET=$want
+  say "card       : only ${free} MB free of ${total} (something else holds ${used} MB)."
+  say "             planning with ${want} MB (VICTORY_VRAM_BUDGET_MB) instead of the whole card."
+  say "             The last run wanted 8,954 MB: if a program is holding the card, close it,"
+  say "             or the run spends its time on the overflow rather than on frames."
+}
+
 nice_note() {
   local hard; hard=$(ulimit -He 2>/dev/null || echo 0)
   [ "${hard:-0}" -gt 0 ] && { say "priorities: Wine may raise them (RLIMIT_NICE $hard)"; return 0; }
@@ -347,7 +379,10 @@ fi
 
 # The switches, added last so they are the last word - and a name the caller set
 # with their own `--set` is left to the caller, whoever that is.
+CARD_FREE=""; CARD_BUDGET=""
+card_note
 fox=("${SET_DEFAULTS[@]}")
+[ -n "$CARD_BUDGET" ] && fox+=("VICTORY_VRAM_BUDGET_MB=$CARD_BUDGET")
 [ -n "${FOX:-}" ] && fox+=("${SET_FOX[@]}")
 for pair in "${fox[@]}"; do
   name=${pair%%=*}; taken=0
@@ -356,7 +391,7 @@ for pair in "${fox[@]}"; do
 done
 
 case "$mode" in
-  check) nice_note; exit 0 ;;
+  check) nice_note; card_note; exit 0 ;;
   verdict) do_verdict; exit 0 ;;
   warm) do_warm; exit 0 ;;
   desktop) do_desktop; exit 0 ;;

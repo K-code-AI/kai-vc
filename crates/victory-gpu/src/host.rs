@@ -1033,6 +1033,15 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// The comparing inside the copying back: microseconds in `shadow::find_all`,
+/// and the bytes it looked at. The two together say which problem this is - the
+/// first run of the split (7bd6c202, 2026-11-29, 20 min) copied 1.0 MB in
+/// 26 ms with no fence wait in it at all, so the time went on comparing memory
+/// the title had declared and almost never written, and the fix is to know what
+/// changed rather than to look.
+static SCAN: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
 /// that while the thread that holds the submission lock was working (the
@@ -6603,11 +6612,18 @@ fn hand_back(back: &[Declared]) {
             }
             work.extend(spans.into_iter().map(|(from, to)| (shadow.clone(), from, to)));
         }
-        #[cfg(feature = "diagnostics")]
+        // Timed in every build, like the wait for the fetch: what it costs
+        // against the bytes it turns up is the whole difference between a
+        // copy-back slow because the world declares too much and one slow
+        // because copying is slow, and only the diagnostics build used to know.
         let scanning = std::time::Instant::now();
+        let scanned: usize = work.iter().map(|(_, from, to)| to.saturating_sub(*from)).sum();
         let found = crate::shadow::find_all(&work);
+        let scanned_us = scanning.elapsed().as_micros() as u64;
+        SCAN[0].fetch_add(scanned_us, Ordering::Relaxed);
+        SCAN[1].fetch_add(scanned as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+        crate::copystat::add(crate::copystat::C::BackScanUs, scanned_us);
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
@@ -13971,8 +13987,17 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let back_wait_ms = COPY_BACK[2].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
-        let back = if back_wait_ms > 0.05 {
-            format!("{back_ms:.1} copying back {back_mb:.1} MB, {back_wait_ms:.1} of it waiting for the card")
+        let [scan_ms, scan_mb] = [0, 1].map(|i| SCAN[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
+        // Told whenever there is a copying back to explain, a zero included: the
+        // first run of this (7bd6c202, 2026-11-29, 20 min) copied 1.0 MB in
+        // 26 ms with no wait at all in it, and that absence is the finding - it
+        // rules out the card as the reason and leaves the scan of what to
+        // copy - so hiding a small number would have hidden the answer.
+        let back = if back_ms > 0.5 {
+            format!(
+                "{back_ms:.1} copying back {back_mb:.1} MB ({scan_ms:.1} comparing {scan_mb:.0} MB, \
+                 {back_wait_ms:.1} waiting for the card)"
+            )
         } else {
             format!("{back_ms:.1} copying back {back_mb:.1} MB")
         };
