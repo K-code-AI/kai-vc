@@ -5,3 +5,5 @@ spike/alias-probe
 *.o
 a.out
 spike/uma-sample
+spike/uma-texel
+spike/*.spv

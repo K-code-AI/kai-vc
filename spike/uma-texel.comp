@@ -1,0 +1,18 @@
+#version 450
+
+// Read every texel once and write it to a buffer. Nothing clever: the point is to make the
+// texture unit, not the copy engine, touch the memory, and to time it.
+layout(set = 0, binding = 0) uniform usampler2D tex;
+layout(set = 0, binding = 1) buffer Out
+{
+	uint data[];
+} outBuf;
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+void main()
+{
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	outBuf.data[gl_GlobalInvocationID.y * textureSize(tex, 0).x + gl_GlobalInvocationID.x] =
+		texelFetch(tex, p, 0).x;
+}

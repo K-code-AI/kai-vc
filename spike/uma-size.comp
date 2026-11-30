@@ -1,0 +1,14 @@
+#version 450
+layout(set = 0, binding = 0) uniform usampler2D tex;
+layout(set = 0, binding = 1) buffer Out { uint data[]; } outBuf;
+layout(local_size_x = 16, local_size_y = 16) in;
+void main()
+{
+	if (gl_GlobalInvocationID.x != 0 || gl_GlobalInvocationID.y != 0)
+		return;
+	ivec2 s = textureSize(tex, 0);
+	outBuf.data[0] = uint(s.x);
+	outBuf.data[1] = uint(s.y);
+	outBuf.data[2] = texelFetch(tex, ivec2(0, 0), 0).x;
+	outBuf.data[3] = texelFetch(tex, ivec2(1, 0), 0).x;
+}

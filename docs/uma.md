@@ -129,9 +129,34 @@ What it took, and what the constraints are:
   way in, which is the copy we are trying to delete. How much of the working set can live linear
   without a swizzle is the next question, and it is measured, not argued.
 
-Still unproven, and next: that the **texture unit** (not just the copy engine) samples correctly
-and fast from such an image — a compute shader with `texelFetch` — and what a protection fault
-costs at pool scale.
+## The texture unit reads host RAM correctly, at 41% of VRAM
+
+`spike/uma-texel.c` with `spike/uma-texel.comp`: a compute shader `texelFetch`es every texel of a
+4 MB `R32_UINT` texture and writes it to a buffer, 200 rounds, two modes.
+
+| | texels correct | rate |
+|---|---|---|
+| device-local, optimal tiling (the ordinary path) | **1,048,576 / 1,048,576** | **5,264 Mtexel/s** |
+| **our `mmap` allocation, linear, cached type #3** | **1,048,576 / 1,048,576** | **2,145 Mtexel/s** |
+
+**So a texture the CPU wrote, in memory the CPU allocated, is sampled correctly by the card at
+about 2.4x the cost of VRAM — not an order of magnitude.** The cold tail of a working set can
+live in the pool. What the ratio means is limited by the shape of the test — one pass, no
+filtering, a 4 MB working set that partly lives in cache — so treat 2.4x as a measured ratio
+under a simple access pattern, not a bandwidth ceiling; the absolute figures (8.6 GB/s host,
+21 GB/s VRAM) are far below what either side can do and should not be quoted as such.
+
+Three bugs surfaced here, all invisible without the control mode, all mine: recording into a
+command buffer that had already been submitted without resetting it (dispatches silently did
+nothing, output all zero); comparing a 32-bit word against the **R channel of an 8-bit format**
+(every texel was being read correctly and scored wrong); and expecting a clear colour's components
+in the wrong byte order. The lesson is procedural and it is worth keeping: **every capability
+spike ships with a control that exercises the same path through the ordinary mechanism**, because
+the alternative is discovering your own harness is broken by concluding the hardware cannot do
+something.
+
+Still unproven: what a protection fault costs at pool scale, which decides whether write-watch is
+affordable, and how much of a real working set can live linear without a swizzle.
 
 ## What UMA buys, stated honestly
 

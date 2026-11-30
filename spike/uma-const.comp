@@ -1,0 +1,8 @@
+#version 450
+// No texture at all: does a compute dispatch reach the storage buffer?
+layout(set = 0, binding = 1) buffer Out { uint data[]; } outBuf;
+layout(local_size_x = 16, local_size_y = 16) in;
+void main()
+{
+	outBuf.data[gl_GlobalInvocationID.y * 256 + gl_GlobalInvocationID.x] = 0xC0FFEEu;
+}
