@@ -381,9 +381,8 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
     Some(u128::from_le_bytes(bytes))
 }
 
-/// One thread at a time changes code: a second one would take the first one's loosened
-/// protection for the page's own.
-static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes code changes and records the replacements for faults already in flight.
+static PATCHING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u8>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
@@ -399,7 +398,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
     if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
-    let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut patches = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
     let here = (at & 15)..(at & 15) + N;
     let mut old = 0u32;
@@ -422,6 +421,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
             if there == now {
+                patches.insert(at, patch.to_vec());
                 break true;
             }
             now = there;
@@ -587,8 +587,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // SAFETY: `n` bytes at `rip` are readable.
-    let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
+    let mut bytes = [0u8; 16];
+    {
+        let patches = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `n` bytes at `rip` are readable; our code patches are serialized.
+        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), n) };
+        if patches.get(&rip).is_some_and(|patch| bytes[..n].starts_with(patch)) {
+            // Another thread replaced the instruction after this thread faulted.
+            return CONTINUE_EXECUTION;
+        }
+    }
+    let code = &bytes[..n];
     let Some((what, len)) = decode::decode(code) else { return 0 };
     let code_len = len;
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
@@ -771,6 +780,38 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_already_in_flight_retries_only_our_unchanged_patch() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        // SAFETY: the test owns this page and does not execute it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let insn = [0xf2, 0x0f, 0x78, 0xc8, 7, 11];
+            std::ptr::copy_nonoverlapping(insn.as_ptr(), page, insn.len());
+            let what = ConsoleOnly::Insertq { dst: 1, src: 0, reg: false, len: 7, idx: 11 };
+            assert!(patch_sse4a(page as usize, &insn, what));
+
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page as u64;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, page as u64);
+
+            let foreign = [0xe9, 0, 0, 0, 0, 0x90];
+            std::ptr::copy_nonoverlapping(foreign.as_ptr(), page.add(32), foreign.len());
+            context.Rip = page.add(32) as u64;
+            assert_eq!(emulate(&mut context), 0);
+
+            std::ptr::copy_nonoverlapping(foreign.as_ptr(), page, foreign.len());
+            context.Rip = page as u64;
+            assert_eq!(emulate(&mut context), 0);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {
