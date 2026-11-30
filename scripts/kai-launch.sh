@@ -163,6 +163,7 @@ card_note() {
     --format=csv,noheader,nounits 2>/dev/null | head -1 | tr ',' ' ')
   [ -n "${free:-}" ] || { say "card       : nvidia-smi did not answer; the layer plans with the system's budget"; return 0; }
   CARD_FREE=$free
+  CARD_TOTAL=$total
   if [ "$free" -ge 6000 ]; then
     say "card       : ${free} MB free of ${total} - the layer's own budget is fine"
     return 0
@@ -182,9 +183,26 @@ card_note() {
 
 nice_note() {
   local hard; hard=$(ulimit -He 2>/dev/null || echo 0)
+  NICE_LIMIT=$hard
   [ "${hard:-0}" -gt 0 ] && { say "priorities: Wine may raise them (RLIMIT_NICE $hard)"; return 0; }
   say "priorities: Wine CANNOT raise thread priorities here (RLIMIT_NICE $hard)."
   say "             worth ~15 ms a frame:  sudo usermod -aG gamemode $USER   then log in again"
+}
+
+# What the machine looked like at the moment of starting, into the log itself.
+launch_note() {
+  # `play` deletes every VICTORY_* that is not on its kept list before spawning
+  # the title, and one of the kept ones is this: the header it writes carries
+  # what the launcher saw, because none of it is knowable afterwards. A run
+  # measured while another program holds 9.5 GB of the card is not the same
+  # measurement as one without, and the frame's own numbers do not say which
+  # it was - the last evening's run at 14.6 fps was read for an hour before
+  # that was noticed at all.
+  local note="card ${CARD_FREE:-?} MB free of ${CARD_TOTAL:-?}, planning with ${CARD_BUDGET:-what the driver reports}"
+  note="$note; priorities $([ "${NICE_LIMIT:-0}" -gt 0 ] && echo "may be raised (RLIMIT_NICE $NICE_LIMIT)" || echo "REFUSED (RLIMIT_NICE ${NICE_LIMIT:-0}): no thread boost, and pipeline waits are given up")"
+  [ -n "${FOX:-}" ] && note="$note; started with --fox (cool_fox's set, the picture-changing ones included)"
+  note="$note; launcher $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  export VICTORY_LAUNCH_NOTE="$note"
 }
 
 wine_bin() {
@@ -492,6 +510,7 @@ if [ -z "${KEEP_SETTINGS:-}" ]; then own_settings; own_switches; fi
 started=$(date +%s)
 say "starting : $w $EXE ${args[*]}"
 nice_note
+launch_note
 say "           log: $(ls -t "$LOGS"/*.log 2>/dev/null | head -1) (the run makes a newer one)"
 
 # The environment Lutris was configured with, and the DLL overrides that were in

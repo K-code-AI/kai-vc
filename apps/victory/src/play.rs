@@ -146,6 +146,13 @@ const SETTINGS: &[(&str, &str)] = &[
 /// passed over for the one with the most memory.
 const KEPT: &[&str] = &[
     "VICTORY_HOME",
+    // What the launcher noticed about the machine before starting: how much of
+    // the card was free at that moment, what it therefore planned with, and
+    // whether Wine will let it raise thread priorities at all. None of it is
+    // knowable after the run from the log, and a run measured under a program
+    // holding 9.5 GB of the card is not the same measurement as one without -
+    // which is only visible if the log says so.
+    "VICTORY_LAUNCH_NOTE",
     "VICTORY_ADAPTER",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
@@ -1332,9 +1339,17 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     for l in no_dlss_note.lines() {
         println!("{l}");
     }
-    std::fs::write(&log, format!("# console={console} build=release commit={} switches: {}\n{mods_line}{note_lines}",
-            env!("VICTORY_BUILD"),
-            line.join(" ")))
+    let launcher_note: String = std::env::var("VICTORY_LAUNCH_NOTE")
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| format!("# launcher: {l}\n"))
+        .collect();
+    std::fs::write(&log, format!(
+        "# console={console} build=release commit={} switches: {}\n{launcher_note}{mods_line}{note_lines}",
+        env!("VICTORY_BUILD"),
+        line.join(" ")
+    ))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
