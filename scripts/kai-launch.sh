@@ -146,6 +146,20 @@ SET_DEFAULTS=(
   # drawn` should fall, and `hitches` must not grow. `--set
   # VICTORY_PIPELINE_WAIT_MS=0` is the give-up-at-once way back.
   VICTORY_PIPELINE_WAIT_MS=50 VICTORY_PIPELINE_WAIT_ONCE_MS=100
+  # The card steps' descriptor slots are written by the sending thread instead of
+  # by the thread preparing the submission. Ours is the shape that measured: there,
+  # the line's thread was 37 of a 39 ms frame and 1.9 ms of that was these slots
+  # (11,000 a frame, 7 ms summed over all threads) while the sender sat idle 30 ms;
+  # frames came out about 1.7 ms shorter (i9-12900K + RTX 4090). It needs the split,
+  # which this launcher has had on since pull request 3809, and the run of
+  # 2026-11-30 12:33 here is the shape it is aimed at: preparing 57.7 ms against 20.5
+  # ms on the card. `--set VICTORY_OFF_LINE=0` is the way back and it wins.
+  VICTORY_OFF_LINE=1
+  # VICTORY_ASK_FIRST is left for a run of its own. It begins the submission's one
+  # asking on a thread beside the planning, which the 370 lock waits a frame in that
+  # same log says is worth trying - but it is a second change to the same path, and
+  # this build has enough in it that a single-name step is worth more than a win no
+  # one can attribute.
   VICTORY_JOIN_COPIES=1 VICTORY_MAP_THREADS=1
   VICTORY_TEXTURE_NO_WAIT=1 VICTORY_UPLOAD_AHEAD=1 VICTORY_LEVELS_ON_DEMAND=1
   VICTORY_GUARD_REST=50000
