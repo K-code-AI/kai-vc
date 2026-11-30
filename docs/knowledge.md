@@ -69,9 +69,24 @@ Two conclusions that survive any rewrite:
 
 ## The toolchain and the environment
 
-- **`RLIMIT_NICE` is hard 0 here**, so a process cannot raise any thread's priority. Designs
-  that assume a boosted worker thread are silently wrong. (Upstream measured thread-priority
-  work at ~15 ms a frame on an RTX 5060 under Proton; we could not use any of it.)
+- **Thread priority is refused on this machine, and the refusal is silent.** `RLIMIT_NICE`
+  arrives as soft 0 / hard 0, so nothing may raise a priority. The fix is already installed —
+  `/etc/security/limits.d/10-gamemode.conf` grants `@gamemode - nice -10` and the user is in
+  that group — **but the login session's supplementary groups do not include it** (gid 385
+  absent; every process of a 20-hour session reads `nice 0/0`), because the group was added
+  after the session started. `pam_limits` is loaded in `system-auth`, so a fresh login would
+  apply it. The trap is how it fails: `nice -n -5 cmd` prints *"Permission denied"* and
+  **exits 0**, running the command at the old priority. Designs that assume a boosted worker
+  are therefore wrong in a way that looks like they worked. The reference line's own run
+  reported `priorities REFUSED (RLIMIT_NICE 0)` from inside the game process. **Our layer
+  acquires the privilege instead of inheriting it** — `setcap cap_sys_nice+ep` on our binary,
+  which the move to Linux-only makes easy — and prints the effective limit in every log so a
+  silent refusal cannot be mistaken for success. (Upstream measured thread-priority work at
+  ~15 ms a frame on an RTX 5060 under Proton; we could not use any of it. That gain remains
+  unproven on this machine.)
+- **The driver changed under us on 2026-11-29** (now 620.73.04, an Open Kernel Module built
+  that day). Any baseline from before it is a comparison across a driver change and should be
+  labelled as one, the same way a translator bump invalidates the shader cache.
 - **GE-Proton 11-15 does not export `GetLogicalProcessorSetInfo`**, so core-ownership code
   does nothing at all without saying so.
 - **Wine's address space is not the machine's.** Allocations land ~2 MB apart, which made one

@@ -1,46 +1,72 @@
 # foundation
 
-Our own compatibility layer for the Xbox Series title in `/Data/Scarlet/game`, built for
-exactly one machine and nothing else.
+Our own compatibility layer for the Xbox Series title in `/Data/Scarlet/game`, built for one
+machine and nothing else. Started empty on 2026-11-30; no code inherited.
 
-**The bar: a steady 30 fps as the game renders it — not frame-generated — with Series S
-visual parity.** Not maximum image quality. Performance, and a picture that matches the
-console's lower tier.
+**The bar: a steady 30 fps as the game renders it — not frame-generated — with Series S visual
+parity.** Performance, not maximum image quality.
 
-This branch started empty on 2026-11-30 by the owner's instruction. No code is inherited.
-Everything we learned is written down in `docs/` instead, and the earlier lines are
-reference we draw from freely and adapt our own way:
-
-| Source | What it is | How we treat it |
-|---|---|---|
-| `main` (tag `reference/victory-layer-20261130`) | the VIctory-based layer we built for a year of sessions: 12.3 fps median in a demanding area, crash fixed, still the thing the game is played with | reference; still ships; the launcher at `/Data/Scarlet/kai-vc/scripts/kai-launch.sh` is what starts the game today |
-| `upstream` trustno1-coder/VIctory-NVIDIA | the base | ideas, patches, issues |
-| `coolfox`, `kelvaroq`, foxhound | forks with their own fixes and measurements | ideas, patches |
-| vktory6/VKtory | AMD-focused layer with a Rust D3D12-on-Vulkan backend (vkback) and the most honest memory notes anywhere | ideas; the closest existing thing to what our backend would be |
-
-Nothing here is bound to any of them.
-
-## Read these, in order
-
-1. **`docs/knowledge.md`** — the facts that cost sessions. Read it before writing code;
-   most ideas for this project have already been tried, measured, and sometimes disproved.
-2. **`docs/workflow.md`** — how the project is worked, including the two rules that keep
-   the human's time cheap: the agent never launches the game, and the log has to explain
-   itself.
-3. **`docs/decisions.md`** — append-only. Every choice with real consequences, with the
-   reasoning that made it, so it can be revisited rather than re-litigated.
-4. **`docs/handoff.md`** — where things are right now and what the next step is. Updated
-   whenever work stops. If you have read this file, you can continue the project.
-5. `docs/reference/` — the two long documents carried over from the reference line: the UMA
-   assessment and the plan that preceded this branch.
+Everything else is in two places: **`docs/knowledge.md`** for measured facts, and **the git
+log** for what we did and why. The reasoning belongs in commit messages, so the history is the
+documentation. This file is the only thing a newcomer must read to start.
 
 ## The machine
 
-i5-12600KF (6P + 4E, 16 threads, **no AVX-512**) · RTX 5070 **12 GB** · 128 GB RAM ·
-NVIDIA 615.78.08 · Linux, Wine via GE-Proton 11-15 · prefix `/Data/Scarlet/prefix` ·
-game `/Data/Scarlet/game` · 16 GB ramdisk at `/mnt/ramdisk` · hard `RLIMIT_NICE` of 0.
+i5-12600KF (6P + 4E, 16 threads, **no AVX-512**) · RTX 5070 **12 GB** (12,227 MiB) · 128 GB RAM ·
+NVIDIA **620.73.04**, built 2026-11-29 · Linux, Wine via GE-Proton 11-15 · prefix
+`/Data/Scarlet/prefix` · game `/Data/Scarlet/game` · 16 GB ramdisk at `/mnt/ramdisk`.
 
-## Status
+The driver moved on 2026-11-29, so any baseline from before that is against a different one.
 
-Nothing runs yet — this is the empty start. The game is played today with the reference
-build; see `docs/handoff.md`.
+## Sources — taken from freely, adapted our own way
+
+| | |
+|---|---|
+| `main`, tag `reference/victory-layer-20261130` | the layer we built in **a week** (2026-11-23 to 2026-11-30): crash fixed, 12.3 fps median in a demanding area. Worktree `/Data/Scarlet/kai-vc`, still installed and still what the game is played with. Its launcher `scripts/kai-launch.sh`, its `scripts/kai-verdict.sh` and its 455 files of policy checks are all readable reference |
+| `upstream` trustno1-coder/VIctory-NVIDIA | the base: code, issues, other people's measurements |
+| `coolfox`, `kelvaroq`, foxhound | forks with their own fixes and their own numbers |
+| vktory6/VKtory | AMD-focused, with a Rust D3D12-on-Vulkan backend (vkback) and the best memory notes anywhere |
+
+## Rules in force
+
+1. **Never launch the title, never allocate the GPU.** Our own process holds VRAM and tens of
+   GB of RAM; the owner is off while playing, so anything measured with the agent awake is
+   void. CPU-only work: logs, code, host tests, builds, CPU-only subcommands.
+2. **Never ask the owner to run an experiment.** They have no time to test. Make the ordinary
+   log answer by itself — every change prints its own row in a normal run — so one ordinary
+   play session answers several questions.
+3. **One variable per run**, and never mix a cache invalidation with a measurement run.
+4. **Instruments before arguments.** A large change is justified by a measurement built first,
+   not by a plausible story.
+5. **When the owner says they are testing:** stop, revert anything uncommitted, confirm the
+   installed build equals the staged one, confirm nothing of ours is running, and wait.
+
+## Decisions in force
+
+Full reasoning is in the commit that made each one; `git log` is the record.
+
+- **Start empty, and let this be the main line** (`754fe2d`, `7ee13ae`). Knowledge transfers as
+  writing; code does not. Reference stays buildable and stays playable.
+- **Rust** (`7ee13ae`) — leverage, not taste: every source we draw from is Rust, including
+  VKtory's backend, and the measured bottleneck is not language-bound. Contained exception: a
+  vkd3d-proton fork would be C++, and the placement spike decides that.
+- **Linux-only; the single exe is abandoned** — which is what makes `setcap`, DMA-BUF,
+  `mmap(MAP_FIXED)`, `memfd`, `userfaultfd` and owning a `VkDevice` available to us.
+- **Acquire privileges, do not inherit them**: `setcap cap_sys_nice+ep` on our binary rather
+  than hoping the login session handed us `RLIMIT_NICE`. Priority loss is silent — `nice -n -5`
+  prints an error and exits 0.
+- **Spike before replacing vkd3d-proton** — one question: can memory we allocate be sampled as
+  a texture? Second `VkDevice` over DMA-BUF, or a patch to vkd3d-proton's allocator.
+- **The reference line keeps the owner playing** until this one can boot the title. Never move
+  its launcher or switch its worktree out.
+
+## Status and next
+
+Nothing runs yet. Next, in order:
+
+1. **Per-kind memory table** — MB/frame copied to the card, read by the CPU afterwards, read by
+   the card in place, by title memory kind. The instrument that says whether unified placement
+   is worth anything when the shortfall is ~0.5 GB rather than 4.
+2. **Placement spike**, whose written answer chooses own-backend or fork-vkd3d.
+3. **Frame attribution** in every ordinary log: preparing / copies out / copying back / on card.
+4. **One scene at steady 30 fps, screenshots compared** against the reference build.
