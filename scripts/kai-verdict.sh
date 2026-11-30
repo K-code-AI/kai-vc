@@ -96,7 +96,7 @@ fi
 # resolution or DLSS change reaches it. Over the hour run of 166bcabc on
 # 2026-11-29: preparing 51.3, copies out 27.3, copying back 17.8, on the card
 # 3.9 ms a frame. The build after it (#2971, #2509, #2530) is about the first two.
-_pre=$(grep -aoE '\([0-9.]+ preparing' "$tmp" | awk '{gsub("[(:]","",$1); s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f", s/NR; else printf "-"}')
+_pre=$(grep -aoE '\([0-9.]+ preparing' "$tmp" | awk '{gsub("[(:]","",$1); s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f", s/NR; else printf "-"}' || true)
 _cop=$(grep -aoE 'copies [0-9.]+ ms' "$tmp" | awk '{s+=$2; if($2>m)m=$2} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}' || true)
 _bak=$(grep -aoE '[0-9.]+ copying back' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}' || true)
 _crd=$(grep -aoE '[0-9.]+ on the GPU' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "%.1f (max %.1f)", s/NR, m; else printf "-"}' || true)
