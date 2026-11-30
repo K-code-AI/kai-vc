@@ -130,6 +130,15 @@ _wait=$(grep -aoE '[0-9.]+ waiting for the card' "$tmp" | awk '{s+=$1} END {if(N
 # nothing - which is why FRONT_SIFT and FLUSH_SIFT are on now. Read this row
 # after any change to the copy or step path: it moves with them, and not with
 # resolution or DLSS.
+# Draws the title asked for that never happened because the host pipeline was
+# still being made. This is the other side of the choice made on 2026-11-29 to
+# stop waiting half a second for a pipeline that could not be given a higher
+# priority: without the wait the frame is not held up, and whatever still has no
+# pipeline is dropped instead of drawn late. Fewer milliseconds and a less
+# complete picture are both true at once, so both are printed - the frame's own
+# time above, and what was not in it here.
+_drops=$(grep -aoE 'dropped [0-9]+ draws or dispatches \([0-9]+ being made\)' "$tmp" \
+  | awk '{s+=$2; if($2>m)m=$2; gsub(/\(/,"",$6); made+=$6; n++} END {if(n) printf "%.0f a frame on average, worst %.0f, with %.0f pipelines being made at the time", s/n, m, made/n; else printf "not said"}' || true)
 # The worst frames, and what else the log was saying at that moment. This turns
 # "median 14.6 fps, min 0.3" from a mystery into an answer: on 2026-11-29 the
 # three worst frames of the run - 0.3 and 0.4 fps, three seconds a frame - all
@@ -173,6 +182,7 @@ _done=$(grep -aoE 'since the start: [0-9]+ slots found uploaded al[a-z]*' "$tmp"
 _starve=$(grep -aoE 'written [0-9]+ frames ago' "$tmp" | awk '{s+=$2; if($2>m)m=$2; n++} END {if(n) printf "mean %.0f, worst %d frames", s/n, m; else printf "not said"}' || true)
 _due=$(grep -aoE '[0-9]+ of them due' "$tmp" | awk '{s+=$1; if($1>m)m=$1} END {if(NR) printf "worst %d waiting at once (mean %.0f)", m, s/NR; else printf "-"}' || true)
 _cmp=$(grep -aoE '[0-9.]+ comparing [0-9]+ MB' "$tmp" | awk '{s+=$1; b+=$3} END {if(NR) printf "%.1f ms comparing %.0f MB", s/NR, b/NR; else printf "not told (a build before the comparing was timed)"}' || true)
+  echo "  not drawn: ${_drops}"
   echo "  steps    : ${_steps}; ${_refr}"
   echo "             ${_sift}"
   echo "  locks    : ${_locks}"
