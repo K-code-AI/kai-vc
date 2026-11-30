@@ -1,0 +1,10 @@
+[package]
+name = "resident"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Where a resource lives this frame, decided by measured cost rather than by habit."
+
+[dependencies]
+pool = { path = "../pool" }
+watch = { path = "../watch" }

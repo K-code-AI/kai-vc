@@ -50,6 +50,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "resident"
+version = "0.1.0"
+dependencies = [
+ "pool",
+ "watch",
+]
+
+[[package]]
 name = "watch"
 version = "0.1.0"
 dependencies = [
