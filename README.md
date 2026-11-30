@@ -33,7 +33,9 @@ The driver moved on 2026-11-29, so any baseline from before that is against a di
 | `coolfox` (DoubleGhosty), `kelvaroq` (stellarr-studio) | forks with their own fixes and their own numbers |
 | vktory6/VKtory | AMD-focused, with a Rust D3D12-on-Vulkan backend (vkback) and the best memory notes anywhere |
 
-
+**The rules in force are in [`AGENT.md`](AGENT.md)** — what may be run, what may be measured, and
+what to do the moment the owner says they are testing. They moved there so an agent opening this
+repository finds them in the file agents are told to read, rather than three screens down.
 
 ## Decisions in force
 
