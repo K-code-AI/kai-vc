@@ -36,3 +36,23 @@ esac
 
 cargo xwin test -p victory-shader --target "$target" --offline --release -- "${skip[@]}" 2>&1 |
   grep -aE "^test result|^error" | head -4
+
+# Our own `memcmp`, which stands in for the C runtime's in the shipped exe, is
+# checked here rather than by `cargo test`: apps/victory does not compile for
+# the host in this tree at all, and the module depends on nothing but core's
+# SSE2 intrinsics, so rustc can take the file as it stands and the check runs on
+# whatever machine runs the gate. It is the whole correctness argument for a
+# function whose only purpose is to be faster - every length to 200, three
+# offsets, every position of a change - so it should not depend on a Windows
+# test binary nobody here can run.
+echo "memcmp: the module's own check, native to this machine"
+mptest=$(mktemp -d)
+if rustc --edition 2024 --test -O apps/victory/src/memcmp.rs -o "$mptest/mcmp" 2>"$mptest/err"; then
+  "$mptest/mcmp" 2>&1 | grep -aE "^test result|^error" | head -2
+  rm -rf "$mptest"
+else
+  echo "memcmp: would not compile for the host; the exe still ships it under cfg(windows)"
+  sed -n '1,8p' "$mptest/err"
+  rm -rf "$mptest"
+  exit 1
+fi
