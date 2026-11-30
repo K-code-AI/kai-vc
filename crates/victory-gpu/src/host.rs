@@ -12677,6 +12677,18 @@ impl Batch {
             if batch {
                 let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
                 spans.retain(|_| !same.next().unwrap_or(false));
+            } else if crate::toggled!("VICTORY_LOCKFREE_NEW") {
+                // The same question as the line below it, answered from one
+                // snapshot of the write watch instead of the journal's lock
+                // taken once per range: between seven and nine thousand ranges
+                // a frame ask it, and that lock is the one the landing threads
+                // take to write. The snapshot answer already existed here and
+                // nothing called it - upstream pull request 3650 (happyrain01)
+                // is where that was noticed. `VICTORY_LOCKFREE_NEW=0` asks the
+                // journal per range again, as before.
+                crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+                let snap = &self.ahead_snap;
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snap, *from, *to - *from));
             } else {
                 spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             }
