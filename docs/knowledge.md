@@ -160,6 +160,16 @@ heaps' records and the waits around them. **The remaining ~45 ms is not attribut
 ordinary log at all** - reaching it needs instrumentation, which means a rebuild, which the
 reference line is not for.
 
+**What the 9.5 ms actually was, separated on this machine.** Walking 8,947 items eight times and
+checking one flag each time costs **0.020 ms** - **0.2% of it** (`crates/submit`, `--example shape`).
+The remaining 9.47 ms is about **132 ns a step** of work done *per step*: locks, driver calls,
+decisions. So the answer is not a cleverer enumeration - it is that the 8,606 steps which copy nothing
+must never reach the code that does per-step work. Having writes name themselves does that: 0.002 ms
+a frame when the writes fall in a run, 0.003 ms when they are scattered, 7x under even the bare walk
+and 0.01% of a 30 fps frame. Guard asking splits the same way: foxhound's 156 guards a frame fell to
+60 by batching calls, and our merged spans land at 8 a frame when writes cluster and 336 when they do
+not - so locality decides how much batching buys, never whether asking once per thing is wrong.
+
 Two constraints fall out for our own layer, and they are the reason the log was worth reading
 before the code was written. A watch that costs 2.8 ms per frame on the reference's mechanism is
 the same job the measured `userfaultfd` write-protect does in 0.2 ms for the title's actual

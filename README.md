@@ -75,7 +75,7 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## What exists
 
-Five crates, each tested, each with its measurements in `docs/uma.md`:
+Six crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -83,6 +83,7 @@ Five crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/gpu` | binds a pool range to the card: import, linear sampled image, and the test that proves it — *RTX 5070: 4096 words, 0 wrong, memory type #3*, the card reading bytes the CPU wrote with no upload between |
 | `crates/watch` | who says a page was written: `scan::Scan` (asynchronous, answered by pagemap, ~300 ns a page) and `Watch` (blocking, event queue, ~20 µs a write); both refuse to start on a machine where they would report wrongly |
 | `crates/resident` | where a resource lives this frame, from measured cost — sampling rate by locality, boundary copy amortised over the measured write period, payback inside a horizon; nothing is walked at end of frame |
+| `crates/submit` | submission bookkeeping that costs what changed: writes name themselves, flushes read the list, guard spans merge — measured 0.002–0.003 ms a frame against 0.020 ms for the bare walk the reference shape paid |
 | `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |
 
 The architecture question is answered: **we can own the memory, the card samples our RAM correctly,
@@ -92,8 +93,9 @@ What is not answered is the title itself — see `docs/uma.md` for the open list
 ## Next
 
 1. **Answering the title's calls.** `crates/host` is the frame and its accounting; what is missing
-   is the surface the title actually calls, and the rule it must obey is the one the frame line
-   enforces — 62 ms of `preparing` is the thing being avoided, not matched.
+   is the surface the title actually calls. The rule it must obey is now measured rather than
+   assumed: `preparing`'s 62 ms is per-step work at ~132 ns a step, so a step that changes nothing
+   must not reach any code at all — which is what `crates/submit` is for.
 2. **Frame attribution in the ordinary log** from the first commit that renders: prepare, boundary
    traffic, moves decided, time on the card. A frame that cannot explain itself gets guessed at later.
 3. **Locality and texel counts per resource kind**, measured from real traffic, which is what
