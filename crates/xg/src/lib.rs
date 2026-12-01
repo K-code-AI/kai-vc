@@ -363,6 +363,84 @@ pub fn linear_chain_size(
     at.saturating_add(fp.size)
 }
 
+/// What a format's storage unit is: how many bytes, and how many texels on a side they cover.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FormatInfo {
+    /// Bytes per block.
+    pub bytes: u32,
+    /// Texels per block edge: 1 for an ordinary format, 4 for block-compressed ones.
+    pub block: u32,
+}
+
+/// The format's storage unit, by its number.
+///
+/// **The number is a `DXGI_FORMAT`.** `docs/knowledge.md` said otherwise for a while, on the strength of
+/// noticing that this field puts `R8_TYPELESS` at 60 and `R8_UNORM` at 61 — which is exactly where
+/// `DXGI_FORMAT` puts them (`/usr/lib/mingw64-toolchain/x86_64-w64-mingw32/include/dxgiformat.h`:
+/// `DXGI_FORMAT_R8_TYPELESS = 0x3c`). The observation was right and the conclusion drawn from it was wrong,
+/// and the cost of that error was a blocked path: with the field treated as a private numbering the format
+/// table had to be reverse-engineered, when the authoritative table is a header on this machine. The ranges
+/// below are the reference's — the implementation that runs this title today, which agrees — and the spot
+/// checks in the tests are quoted from the header, so a transcription error shows up as a failing test
+/// rather than as memory corruption.
+///
+/// Formats with no size (0, and the video and packed ranges the reference does not answer either) return
+/// `None`, which the caller turns into a refusal rather than a guess.
+pub fn format_info(format: u32) -> Option<FormatInfo> {
+    let (bytes, block) = match format {
+        1..=4 => (16, 1),
+        5..=8 => (12, 1),
+        9..=22 => (8, 1),
+        23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1),
+        48..=59 | 68 | 69 | 85 | 86 | 115 => (2, 1),
+        60..=65 | 190 => (1, 1),
+        70..=72 | 79..=81 => (8, 4),
+        73..=78 | 82..=84 | 94..=99 => (16, 4),
+        118..=120 => (3, 1),
+        _ => return None,
+    };
+    Some(FormatInfo { bytes, block })
+}
+
+/// The depth-stencil formats, which are not answerable as a linear footprint yet.
+///
+/// They are `DXGI_FORMAT_R32G8X24_TYPELESS` through `X32_TYPELESS_G8X24_UINT` (19 to 22) and
+/// `R24G8_TYPELESS` through `X24_TYPELESS_G8_UINT` (44 to 47) — read off the header, not recalled. Two
+/// reasons to refuse rather than compute: a depth image is not sampled the way the measured rule was
+/// measured, and the two-plane forms (a depth plane and a stencil plane with different formats and, in the
+/// reference, a 512-byte row alignment of their own) need a layout we have not asked the driver about. A
+/// depth buffer is a render target and stays on the card anyway.
+fn depth_stencil(format: u32) -> bool {
+    matches!(format, 19..=22 | 44..=47)
+}
+
+/// How much room this resource takes when we answer it with a linear layout, and `None` when we cannot say.
+///
+/// This is the answer `GetResourceAllocationInfo` gives. It is the measured `LINEAR` rule applied through
+/// the format's own unit, so the number is one the driver itself returned for that shape — and it is
+/// deliberately *our* layout rather than the console's tiled one, which the reference computes with a
+/// 256-byte pitch and a swizzle table we would then have to be able to read from the CPU.
+///
+/// `None` for a resource that is not a texture, for multisampled ones, for 3D (the footprint probe asked
+/// about 2D; extrapolating a rule to a third dimension is how a size ends up too small) and for
+/// depth-stencil. An array or cube repeats the chain per slice, which is what "memory the CPU walks" means
+/// for one and what the per-level image bindings will follow.
+pub fn linear_allocation(desc: &ResourceDesc) -> Option<usize> {
+    if !matches!(desc.dimension, DIM_1D | DIM_2D) || desc.samples > 1 || depth_stencil(desc.format) {
+        return None;
+    }
+    let info = format_info(desc.format)?;
+    // `width` is 64 bits on the description and 32 in the arithmetic, because a row of texels that needs
+    // more than four gigapixels is not a texture anyone is going to place in a 7.7 GiB pool. Refusing it
+    // here says so; truncating it would size the resource at a fraction of itself.
+    let width = u32::try_from(desc.width).ok()?;
+    let mips = u32::from(desc.mips.max(1));
+    let chain = linear_chain(info.bytes, info.block, info.block, width, desc.height.max(1), mips);
+    let (at, last) = chain.last()?;
+    let slices = usize::from(desc.depth_or_array.max(1));
+    Some((at + last.size).saturating_mul(slices))
+}
+
 /// Said once per distinct answer, so the ordinary log tells us whether the title took it.
 static SAID: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
 
@@ -519,6 +597,71 @@ pub unsafe extern "win64" fn XGCreateTextureComputer(
 
 #[cfg(test)]
 mod tests {
+    // The numbers in these names are `DXGI_FORMAT` values quoted from
+    // /usr/lib/mingw64-toolchain/x86_64-w64-mingw32/include/dxgiformat.h, which is what makes them
+    // evidence rather than a guess about a header.
+    #[test]
+    fn a_format_number_is_a_dxgi_format_and_its_unit_is_measured_from_there() {
+        assert_eq!(format_info(60), Some(FormatInfo { bytes: 1, block: 1 }), "R8_TYPELESS = 0x3c");
+        assert_eq!(format_info(61), Some(FormatInfo { bytes: 1, block: 1 }), "R8_UNORM = 0x3d");
+        assert_eq!(format_info(28), Some(FormatInfo { bytes: 4, block: 1 }), "R8G8B8A8_UNORM = 0x1c");
+        assert_eq!(format_info(26), Some(FormatInfo { bytes: 4, block: 1 }), "R11G11B10_FLOAT = 0x1a");
+        assert_eq!(format_info(10), Some(FormatInfo { bytes: 8, block: 1 }), "R16G16B16A16_FLOAT = 0xa");
+        assert_eq!(format_info(71), Some(FormatInfo { bytes: 8, block: 4 }), "BC1_UNORM = 0x47");
+        assert_eq!(format_info(83), Some(FormatInfo { bytes: 16, block: 4 }), "BC5_UNORM = 0x53");
+        assert_eq!(format_info(99), Some(FormatInfo { bytes: 16, block: 4 }), "BC7_UNORM_SRGB = 0x63");
+        assert_eq!(format_info(0), None, "UNKNOWN has no size, and guessing one is worse than refusing");
+        assert_eq!(format_info(200), None);
+    }
+
+    #[test]
+    fn a_linear_allocation_is_the_measured_footprint_through_the_format_unit() {
+        // Both expected sizes are `spike/linear-footprint.c` answers: rgba8 at 256x256, and BC3 at 129x65
+        // where the block arithmetic and the 32-byte pad both have to be right.
+        let mut d = desc(3, 0);
+        d.format = 28;
+        d.width = 256;
+        d.height = 256;
+        d.mips = 1;
+        assert_eq!(linear_allocation(&d), Some(262144));
+        d.format = 77; // BC3_UNORM_SRGB, 16 bytes over a 4x4 block
+        d.width = 129;
+        d.height = 65;
+        assert_eq!(linear_allocation(&d), Some(9248));
+        // A chain is the levels one after another, and a cube repeats that chain six times.
+        d.format = 28;
+        d.width = 64;
+        d.height = 64;
+        d.mips = 3;
+        assert_eq!(linear_allocation(&d), Some(21504));
+        d.depth_or_array = 6;
+        assert_eq!(linear_allocation(&d), Some(6 * 21504));
+    }
+
+    #[test]
+    fn what_a_linear_allocation_refuses_to_size() {
+        // Depth-stencil: 19..=22 and 44..=47 are the D32_S8 and D24 families in the header, and neither the
+        // two-plane layout nor a linear depth image was ever measured.
+        let mut d = desc(3, 0);
+        d.format = 45; // D24_UNORM_S8_UINT = 0x2d
+        d.width = 256;
+        d.height = 256;
+        d.mips = 1;
+        assert_eq!(linear_allocation(&d), None);
+        // Multisampled, and a dimension the footprint probe never asked about.
+        let mut ms = desc(3, 0);
+        ms.format = 28;
+        ms.samples = 4;
+        assert_eq!(linear_allocation(&ms), None, "MSAA has no linear form");
+        let mut three_d = desc(3, 0);
+        three_d.format = 28;
+        three_d.dimension = 4;
+        assert_eq!(linear_allocation(&three_d), None, "3D is not a measured shape");
+        let mut buf = desc(1, 0);
+        buf.format = 28;
+        assert_eq!(linear_allocation(&buf), None, "a buffer is sized by its own length");
+    }
+
     use super::*;
 
     fn desc(dimension: u32, flags: u32) -> ResourceDesc {

@@ -144,10 +144,19 @@ either way. A test that restates the constant it checks is not a test of it.
 
 Two related facts from the same reading, both of which constrain work that has not happened yet:
 
-- **The console's `format` field is not `DXGI_FORMAT`.** Its numbering places `R8_TYPELESS` at 60 and
-  `R8_UNORM` at 61, where DXGI has them at 51 and 52. Any bytes-per-block table written from memory of
-  DXGI would be wrong in a direction that shows up as memory corruption, not as an error. Derive the table
-  or refuse; do not recall it.
+- **The console's `format` field is `DXGI_FORMAT`.** An earlier version of this note said the opposite, and
+  it is worth keeping the shape of the mistake: the observation was correct — this field does put
+  `R8_TYPELESS` at 60 and `R8_UNORM` at 61 — and it was checked against a remembered DXGI numbering that
+  placed them at 51 and 52, which is wrong. `dxgiformat.h`, on this machine under the MinGW toolchain, says
+  `DXGI_FORMAT_R8_TYPELESS = 0x3c` and `R8_UNORM = 0x3d`: **60 and 61**, exactly the console's numbers. The
+  reference agrees, and its `element(format)` table is a set of `DXGI_FORMAT` ranges (`70..=72` is BC1
+  typeless/unorm/srgb at 8 bytes over a 4x4 block; `94..=99` is BC7 at 16), which is the check that settles
+  it rather than a second opinion.
+  The cost of the wrong note was a blocked path: with the field treated as a private numbering, the format
+  table had to be reverse-engineered from the title, so `GetResourceAllocationInfo` and per-resource texel
+  counts stayed open. They are now answered by `xg::format_info`, whose tests quote the header's values.
+  The lesson is not *distrust memory*, it is *memory of an enum is not evidence*: one `grep` on a header the
+  compiler already uses cost seconds, and had been the answer the whole time.
 - **Computing a resource's footprint in the console's tiled swizzle layouts means implementing those
   layouts**, which is what the reference's `texture` module actually is (dimensions, swizzle, planes,
   per-level regions). It is *not* needed for the answer this layer intends to give: a `LINEAR` footprint is
