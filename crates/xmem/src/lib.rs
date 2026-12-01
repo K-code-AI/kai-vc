@@ -37,6 +37,8 @@ use std::fmt;
 
 /// 2 MiB. Physical pages in this API are huge pages, which is the same requirement the pool and the
 /// write-watch already have, arriving as an API rule rather than a performance note.
+pub mod exports;
+
 pub const HUGE: usize = 2 << 20;
 
 /// The structure the title reads, in the oldest layout we know of. Newer titles pass other values
