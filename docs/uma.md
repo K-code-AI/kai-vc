@@ -552,10 +552,32 @@ an invalidate.
 
 **What is not proven, as precisely as what is.** A *compute* shader and a *storage buffer* were tested; a
 fragment shader writing to a storage *image* over host memory is the shape a rendered buffer's readback
-actually takes, and it is a different access path. Native only — the Wine case is unrun. The CPU read happens
+actually takes, and it is a different access path. **The Wine case has since been run and holds** (below). The CPU read happens
 after the queue is idle, so coherence is proven and concurrency is not: reading while the card is still
 writing is a hazard that needs ordinary pipelining to order it — a barrier or an event, cheap, not a copy.
 And the two directions were proven in separate programs, never interleaved in one loop.
+
+**The same binary under winevulkan, and it holds at the setting the design wants.** Built with mingw and run
+in the private prefix, unchanged source: the import, the bind, and both passes, at **16 MiB on the cached
+type** as well as the default one.
+
+```
+note  types that can carry a host pointer: 2 host-visible write-combined  3 host-visible cached
+ok    16777216 bytes of the CPU's memory imported as a VkDeviceMemory
+ok    pass 1: after idle, with nothing flushed or copied, the CPU read what the shader wrote, all 4194304 words
+PROVEN
+```
+
+That matters for a decision that has been open for weeks and could not be argued to conclusion: **the
+readback path does not force the layer to be native.** Wine had already been shown to carry the outbound
+direction — a shader sampling imported host memory, pixel-exact — and inbound was the case where it might
+have differed, because a write has to reach memory the guest believes it owns and winevulkan sits in between.
+It reaches it. So placement can be weighed on what it actually turns on — `map_memory_placed` for the
+pool's addresses, dma-buf, the fault path, and the `AT_SECURE` consequence of `setcap` — rather than on a
+fear that the copies come back if the layer is not in the process.
+
+Which is not the same as saying the choice is made. It says one of the arguments against Wine is gone, and
+names what the remaining ones are.
 
 ### Two lessons from getting that test to run, because they will recur
 

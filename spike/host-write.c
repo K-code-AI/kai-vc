@@ -35,7 +35,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,9 +53,19 @@
 
 static void *load_lib(void) {
 #ifdef _WIN32
-    return (void *)dlopen("vulkan-1.dll", RTLD_NOW);
+    return (void *)LoadLibraryA("vulkan-1.dll");
 #else
     return dlopen("libvulkan.so.1", RTLD_NOW);
+#endif
+}
+
+/* One name for "find this entry point", because the whole point of running the same file under Wine is
+   that the mechanism, not the loader incantation, is what is being tested. */
+static void *sym(void *lib, const char *name) {
+#ifdef _WIN32
+    return (void *)GetProcAddress((HMODULE)lib, name);
+#else
+    return dlsym(lib, name);
 #endif
 }
 
@@ -136,7 +148,7 @@ int main(int argc, char **argv) {
         printf("FAIL  no Vulkan loader\n");
         return 1;
     }
-    gpd = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    gpd = (PFN_vkGetInstanceProcAddr)sym(lib, "vkGetInstanceProcAddr");
     if (!gpd) {
         printf("FAIL  no vkGetInstanceProcAddr\n");
         return 1;
@@ -246,10 +258,10 @@ int main(int argc, char **argv) {
         printf("FAIL  no host memory to import\n");
         return 1;
     }
-    fprintf(stderr, "[5] device commands fetched, host memory %p\n", (void *)host);
+    /* Every word set to something the shader's values cannot be mistaken for, so a partial landing
+     * reads as a partial landing rather than as a lucky match. */
     for (uint32_t i = 0; i < WORDS; i++)
-        host[i] = 0xDEAD0000u + i;    for (uint32_t i = 0; i < WORDS; i++)
-        host[i] = 0xDEAD0000u + i; /* anything the shader will have to prove it overwrote */
+        host[i] = 0xDEAD0000u + i;
 
     /* Which memory types will carry this pointer at all — not which one we would like. */
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
