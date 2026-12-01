@@ -792,6 +792,45 @@ a tiling we cannot read would be paying twice.
   resolution, and nothing here says what it costs. The copy arithmetic stands either way — copies do not
   get smaller by rendering fewer pixels.
 
+## The copies, by kind, from the same logs
+
+The frame line names three kinds of host traffic, and they are not the same problem. Medians over the 716
+frames of the two logs above:
+
+| kind | ms | MB | effective rate | share of the 71.8 ms frame |
+|---|---|---|---|---|
+| buffer copies out | **26.6** | 48.6 | 1.79 GB/s | **37.0%** |
+| texture uploads | 3.8 | 28.2 | 7.17 GB/s | 5.4% |
+| copying back | **18.8** | 1.0 | 0.05 GB/s | **26.2%** |
+
+Deleting them one at a time, from the same medians: buffer copies alone → 22.1 fps; readback alone → 18.9;
+texture uploads alone → 14.7; all three → **37.8 fps**. So the copy problem is *two* problems worth 26 ms and
+19 ms, and a third worth 4 ms that we have spent effort on because textures are what a memory design naturally
+thinks about.
+
+**What each row actually is.**
+
+- **Buffer copies out, 1.79 GB/s.** That is the BAR-bound class: outbound through the 256 MiB window was
+  measured at 1.39 GB/s with ReBAR off. 48.6 MB per frame of CPU-written buffers — constants, vertex streams,
+  indirect args — pushed through a 256 MiB aperture is the largest single item in the frame, and it is exactly
+  what `spike/host-frame.c` deletes: the card reads the CPU's buffer, no copy, no flush.
+- **Texture uploads, 7.17 GB/s.** Most of the bytes (28.2 MB) and almost none of the time. Host-sampled
+  textures are still right — they remove 28 MB of traffic and the VRAM they would occupy — but the frame is not
+  waiting on them, and a plan that reaches for texture streaming first spends its effort on 5% of the frame.
+- **Copying back, 0.05 GB/s, which is not a bandwidth figure at all.** One megabyte in 18.8 ms is no memory
+  rate this machine has; the reference's own relay line says so: *"that thread waited 8.3 ms for the card with
+  nothing to land … (the frame line's 'copying back' is its time)"*. It is a thread's wait on a flight, priced
+  as a copy. Our design removes the thing waited for — the card writes into host memory outright
+  (`spike/host-write-image.c`), so there is no landing, no relay and no wait — which is why this row is worth
+  attacking even though its bytes are negligible.
+
+**One honest qualifier on the first row.** The reference's `VICTORY_COPIES_IN_PLACE` line shows it reading a
+median 7 constants in place and handling 21.6 KB of 72.4 KB of copies in place per frame — a trickle next to
+48.6 MB. So the 26.6 ms is the *un-optimised* bulk, not the residue after trying in-place reads; nobody has
+yet measured how much of it the title tolerates being read where it lies. That is our log's first job once we
+render, and it needs a finer split than these three names: "buffer copies" lumps constants, vertex streams,
+meshlets and streaming uploads into one number, and they have different lives.
+
 ## Open
 
 1. **Scale and shape, not mechanism.** The memory mechanism is now demonstrated end to end —
