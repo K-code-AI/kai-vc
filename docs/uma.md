@@ -434,7 +434,9 @@ Two things the table makes sharp rather than debatable:
 - **Promotion only pays when writes are rare, exactly as the cost model insists.** At 25% promoted,
   a refresh every 30 frames costs 1.34 ms a frame; the same promotion with those resources rewritten
   *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
-  agree from opposite directions: the danger is not copying, it is copying something that changed.### What an import costs, measured, which settles the shape of the pool
+  agree from opposite directions: the danger is not copying, it is copying something that changed.
+
+### What an import costs, measured, which settles the shape of the pool
 
 `spike/import-scale.c` hands the driver host memory of increasing size and records whether the bind worked,
 what the card's own used-memory counter moved by, and how long it took. Run 2026-12-01, driver 620.73.04,
@@ -510,6 +512,64 @@ a storage write from a shader into imported host memory is a different access pa
 
 `spike/host-sample.c` carries the check, with the protection to strip taken from `argv` so each run changes
 one thing and the default run is the original four checks unchanged.
+
+### The card can write into the CPU's memory, so readback is not a copy
+
+Everything proven about host imports up to now ran one way: CPU writes, card reads. That covers textures.
+The other half was the last real copy in the design — **readback**, the `copying back` line at 20.1 ms a
+frame in the reference log, inbound at **0.04 GB/s** on this box — and it had never been tested, because
+testing it means a shader writing to memory the driver does not own, which is exactly what the Vulkan
+specification is warm about and precise about not at all.
+
+`spike/host-write.c` binds a storage buffer over imported host memory, dispatches a compute shader that
+stamps predictable values, waits for idle, and asks the CPU what it sees. Run 2026-12-01, driver 620.73.04,
+native:
+
+```
+note  types that can carry a host pointer: 2 host-visible write-combined  3 host-visible cached
+ok    memory type 3 can carry the pointer: host-visible host-coherent host-cached
+ok    16777216 bytes of the CPU's memory imported as a VkDeviceMemory
+ok    storage buffer bound over it (alignment 16, size 16777216)
+ok    pass 0: after idle, with nothing flushed or copied, the CPU read what the shader wrote, all 4194304 words
+ok    pass 1: after idle, with nothing flushed or copied, the CPU read what the shader wrote, all 4194304 words
+```
+
+**It works, and the direction that was missing is the expensive one.** Two dispatches with different seeds,
+so a mechanism that landed once and then served stale bytes would fail the second. At **16 MiB rather than
+16 KiB**, so the result is not the CPU's cache showing it a write that never reached DRAM. And on **both**
+types that can carry a host pointer — the write-combined one and the **cached** one, which is the point: a
+coherent *cached* mapping is where a CPU read belongs, at 25–28 GB/s rather than through a write-combined
+window. The candidate types are printed rather than picked silently, because the choice between those two is
+the whole difference in speed.
+
+**What that does to the budget.** Inbound traffic stops being a transfer. The reference reads the card's
+output back by copying it across a 256 MiB BAR, which is why its inbound figure is 0.04 GB/s — that is a
+property of the path chosen, not of the machine. If a shader writes the result somewhere the CPU already
+owns, there is no inbound copy to be slow and no BAR window to cross, and the `copying back` line is not
+reduced but **removed**. With the sampling result on the way out, the pool is bidirectional: the CPU writes
+and the card reads; the card writes and the CPU reads; neither direction passes through a copy, a flush, or
+an invalidate.
+
+**What is not proven, as precisely as what is.** A *compute* shader and a *storage buffer* were tested; a
+fragment shader writing to a storage *image* over host memory is the shape a rendered buffer's readback
+actually takes, and it is a different access path. Native only — the Wine case is unrun. The CPU read happens
+after the queue is idle, so coherence is proven and concurrency is not: reading while the card is still
+writing is a hazard that needs ordinary pipelining to order it — a barrier or an event, cheap, not a copy.
+And the two directions were proven in separate programs, never interleaved in one loop.
+
+### Two lessons from getting that test to run, because they will recur
+
+**A NULL instance answers five commands and no others** — `vkGetInstanceProcAddr`, `vkCreateInstance`, and
+the three `vkEnumerateInstance*` entry points. Everything else comes back null, and calling null is a
+segfault rather than an error code. `spike/host-write.c` fell into that trap three times
+(`vkDestroyInstance`, `vkEnumeratePhysicalDevices`, `vkCreateDevice`) because the lookup is written once per
+call site and every site looks like the last one. In the layer, entry points are resolved once into a table,
+which is the only reason this bug class cannot exist there.
+
+**A spike must be unbuffered.** The crash printed nothing at all: stdout into a pipe is fully buffered and a
+segfault skips the flush, so the run reported nothing and the only evidence was a signal number. Adding
+`setvbuf(stdout, NULL, _IONBF, 0)` at the top, with stderr progress markers while localising, turned an
+undiagnosable crash into a two-line answer. Every spike here should start that way.
 
 
 ### What importing someone else's memory does to them, and why we can answer it
