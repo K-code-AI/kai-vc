@@ -836,6 +836,34 @@ writes genuinely do cross the link, so they stop earning credit. Worth noting fo
 placement later: that decision sits directly on the measured **1.39 GB/s** outbound copy rate, which is exactly
 what changes when resizable BAR is switched on.
 
+### The watch over a hugetlb pool: it works, and the reporting is really 2 MiB
+
+The follow-up ran the same day (`watch/examples/hugetlb-watch`; reservation and capability applied for the run
+and given back afterwards, logged in `SUDO.md`): reserve `vm.nr_hugepages=256`, map 64 MiB with `MAP_HUGETLB`,
+register it with the same `Scan::new` at a 2 MiB page, write three pages, `take()`.
+
+| | before the watch | while watched | after three writes |
+|---|---|---|---|
+| `KernelPageSize` | 2048 kB | 2048 kB | 2048 kB |
+| `Private_Hugetlb` | 0 kB | 4 096 kB | 8 192 kB |
+| what `take()` reported | — | — | **3 ranges, each 2 097 152 bytes, at exactly the pages written** |
+
+So the answer is that the split-the-page problem belongs to **transparent** huge pages specifically. A pool taken
+from the reserved hugetlb pool keeps its 2 MiB mapping under `UFFDIO_WRITEPROTECT`, and the watch reports one
+range per huge page — the granularity the fault-economics numbers were measured at, rather than a story about it.
+
+Three costs, so nobody adopts this without them:
+
+- **The pages have to be reserved before the run**, which is a privileged setup step: a 10 GiB pool is 5 120
+  pages pinned out of the machine, not reclaimable, and a large reservation on a box that already has most of
+  its RAM spoken for can fail or fragment. This is a launcher-installation decision, not a runtime one.
+- **`Rss` reads `0 kB` for a fully resident hugetlb mapping** on this kernel — the accounting lives in
+  `Private_Hugetlb`. Anything monitoring the pool by RSS would believe it empty. (Discovered here because the
+  first version of this experiment read the wrong field name and reported nothing at all.)
+- **`Pool::huge_bytes_in_place()` reads `AnonHugePages`**, which is transparent-huge-page territory, so it has
+  to learn the hugetlb field when — not if — the pool grows a `MAP_HUGETLB` mapping path. Noted and unwired,
+  because the mapping decision belongs with that change and not with this measurement.
+
 ## Limits, stated honestly
 
 - **Our unified memory is unified in address space, not in access speed.** The console's GPU reads its
