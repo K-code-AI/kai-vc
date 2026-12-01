@@ -176,6 +176,47 @@ does not implement. Those names come from generated registry tables. Presence of
 string was compiled in, and nothing else — it said confidently that dma-buf support was absent and
 host memory absent too, both of which are wrong. Ask the loader.
 
+#### Compressed textures, which is most of a game's texture set
+
+The sampling proof was RGBA8, and almost nothing in a shipped title is RGBA8: the streamed textures a
+title places in its own memory are block-compressed. `spike/host-import.c` had also found that **OPTIMAL
+tiling is refused over host memory**, so if LINEAR were refused for BC1–BC7 the conclusion would have
+been that compressed textures must be copied into VRAM after all — most of the traffic this layer exists
+to delete. `spike/linear-formats.c` asks it per format, native and under Wine, and separates the two
+refusals that would mean different problems (linear-not-allowed versus our-memory-not-accepted):
+
+```text
+format                      lin  opt | linear image | with a host handle: size and row pitch
+R8G8B8A8_UNORM               Y    Y   | ok          | ok, 16384 B, row 256
+R16G16B16A16_SFLOAT          Y    Y   | ok          | ok, 32768 B, row 512
+BC1_RGB_UNORM_BLOCK          Y    Y   | ok          | ok,  2048 B, row 128
+BC3_UNORM_BLOCK              Y    Y   | ok          | ok,  4096 B, row 256
+BC5_UNORM_BLOCK              Y    Y   | ok          | ok,  4096 B, row 256
+BC7_UNORM_BLOCK              Y    Y   | ok          | ok,  4096 B, row 256
+ETC2_R8G8B8_UNORM_BLOCK      .    .   | ok          | import -2, row 0
+```
+
+**BC1, BC2, BC3, BC4, BC5, BC6H and BC7 are all LINEAR, all SAMPLED, all importable from a host
+allocation — and the answers are identical native and under Wine.** The whole compressed family can be
+sampled where the title put it.
+
+**The row pitch is the natural block-packed stride, with no padding**: a 64-wide BC1 image (16 blocks
+across, 8 bytes a block) reports `row 128`; BC3 reports 256; RGBA8 reports 256, which is the same
+row-pitch-exact result measured byte-for-byte before. This is the number the pool has to agree with — a
+title writes rows at the stride it computed, and if the driver expected a padded stride the rows would
+land half a block apart, which is not a texture.
+
+Three things this does not prove, kept in view:
+
+- **Decode correctness.** Creating, importing and binding a BC image is proven; that a shader *decodes*
+  the blocks correctly through an imported linear image is not — the sampling proof was RGBA8. The next
+  check is a solid-colour BC1 and BC3 block written on the CPU and sampled back.
+- **`create` succeeded for ETC2, which supports nothing.** Image creation does not validate usage against
+  format features: the feature bits said no and the import said no, and the create said nothing. Do not
+  read "created" as "supported" anywhere in this table.
+- **Error codes are not stable across the translation layer.** The refused ETC2 import came back `-2`
+  native and `-1` under Wine. Branch on which calls succeed, not on the number a failure carries.
+
 ### The window into the card is 256 MB, and that is resizable BAR
 
 The CPU can address **256 MiB of the 12 GB at a time**. Two consequences, in opposite directions.
