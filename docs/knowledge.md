@@ -242,6 +242,14 @@ read first.
 
 ## The toolchain and the environment
 
+- **Two Rust installs, and only one of them can build Windows code.** `/usr/bin/cargo` is the distro
+  build at `/opt/rust-bin-1.98.1` and carries Linux targets only; the rustup toolchain
+  `~/.rustup/toolchains/1.98.1-x86_64-unknown-linux-gnu`, reached through `~/.cargo/bin/cargo`, also
+  has `x86_64-pc-windows-msvc` — 45 rlibs. Run `cargo xwin` from the distro cargo and it says *"the
+  `x86_64-pc-windows-msvc` target may not be installed"* with no hint that it is installed, somewhere
+  else. Everything Windows here goes through `PATH=$HOME/.cargo/bin:$PATH`. `cargo-xwin`'s SDK and CRT
+  are cached at `~/.cache/cargo-xwin/xwin`, so **Windows DLLs build offline, no network, no Wine**.
+
 - **Thread priority is refused on this machine, and the refusal is silent.** `RLIMIT_NICE`
   arrives as soft 0 / hard 0, so nothing may raise a priority. The fix is already installed —
   `/etc/security/limits.d/10-gamemode.conf` grants `@gamemode - nice -10` and the user is in

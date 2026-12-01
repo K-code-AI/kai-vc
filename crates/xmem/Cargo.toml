@@ -4,3 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "The twelve functions the title asks xmem.dll for, and the ledger behind them."
+
+[features]
+# Off by default. The Linux build is a Rust library with clean symbols; this turns the same twelve
+# functions into the exports a Windows image can bind to, which is what the Wine route needs and what
+# the native loader will call directly instead.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]

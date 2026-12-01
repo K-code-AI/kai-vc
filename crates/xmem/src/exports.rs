@@ -237,6 +237,7 @@ fn page_list(pages: *const usize, n: usize) -> Option<Vec<usize>> {
 
 /// `XMemIsToolsMemAvailable`: a retail console has no tools memory. Saying otherwise sends the title
 /// down development-kit paths that have no implementation here.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemIsToolsMemAvailable() -> Bool {
     NO
 }
@@ -250,6 +251,7 @@ pub extern "win64" fn XMemIsToolsMemAvailable() -> Bool {
 /// that is non-null and unmapped is the caller's bug to take.
 /// `XMemGetWorkingSetStatistics(which, out)` - the numbers the title budgets its streaming against.
 /// See the crate docs for why they are the title's own memory and never this process's commit.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> Bool {
     if out.is_null() {
         return NO;
@@ -270,6 +272,7 @@ pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(which: u32, out: *mut W
 
 /// `XMemTransferMemory(kind, size)`: kind 0 hands title memory to the system, which lowers the
 /// ceiling the title is told about. Other kinds move tools memory, which does not exist here.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> Bool {
     const TITLE_TO_SYSTEM: u32 = 0;
     if kind != TITLE_TO_SYSTEM {
@@ -285,6 +288,7 @@ pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> Bool {
 }
 
 /// `XMemAllocDefault(size, attributes)`: the default heap, in huge pages.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     let _ = attributes;
     let Some(s) = state() else {
@@ -298,6 +302,7 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
 }
 
 /// `XMemFreeDefault(address, attributes)`.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     let _ = attributes;
     if address.is_null() {
@@ -311,11 +316,13 @@ pub extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
 /// `XMemAlloc(size, attributes)`: which heap is asked for sits in the attributes, and every heap the
 /// title names is served from the same pool. Splitting them would only change which number the
 /// ledger loses sight of.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     XMemAllocDefault(size, attributes)
 }
 
 /// `XMemFree(address, attributes)`.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
     XMemFreeDefault(address, attributes);
 }
@@ -323,6 +330,7 @@ pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// `XMemVirtualAlloc(base, size, kind, flags, protect)`: address space, aligned as the kind asks.
 /// `base`, `flags` and `protect` are accepted and not honoured - the pool decides where its ranges
 /// go, and the protections are its own business until something needs otherwise.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -354,6 +362,7 @@ pub extern "win64" fn XMemVirtualAlloc(
 /// that is non-null and unmapped is the caller's bug to take.
 /// `XMemAllocatePhysicalPages(flags, count, pages)`: back up to `*count` pages and report how many
 /// were given, which is the shape the title already budgets around.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub unsafe extern "win64" fn XMemAllocatePhysicalPages(flags: u64, count: *mut usize, pages: *mut usize) -> Bool {
     let _ = flags;
     let Some(wanted) = read(count) else {
@@ -383,6 +392,7 @@ pub unsafe extern "win64" fn XMemAllocatePhysicalPages(flags: u64, count: *mut u
 /// buffer faults on the first unreadable page rather than being copied speculatively, but a pointer
 /// that is non-null and unmapped is the caller's bug to take.
 /// `XMemFreePhysicalPages(n, pages)`.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub unsafe extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> Bool {
     let Some(list) = page_list(pages, n) else {
         return NO;
@@ -404,6 +414,7 @@ pub unsafe extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize
 /// buffer faults on the first unreadable page rather than being copied speculatively, but a pointer
 /// that is non-null and unmapped is the caller's bug to take.
 /// `XMemMapPhysicalPages(address, n, pages)`: map pages onto a reserved address.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub unsafe extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -449,6 +460,7 @@ fn scatter_targets(addresses: *const *mut c_void, n: usize) -> Option<Vec<usize>
 /// that is non-null and unmapped is the caller's bug to take.
 /// `XMemMapPhysicalPagesScatter(addresses, n, pages)`: one page to each address, which is the form
 /// that makes the locality question visible in the API itself.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub unsafe extern "win64" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,

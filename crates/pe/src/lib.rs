@@ -138,6 +138,19 @@ pub struct Tls {
     pub data_end: u64,
 }
 
+/// One name in a DLL's export table.
+#[derive(Debug, Clone)]
+pub struct Export {
+    /// The name as callers bind to it.
+    pub name: String,
+    /// The ordinal, with the table's base already added.
+    pub ordinal: u32,
+    /// Where the code sits, relative to the image base. For a forwarded entry, the string instead.
+    pub rva: u64,
+    /// True when this forwards to another DLL rather than defining the function.
+    pub forwarded: bool,
+}
+
 /// One imported DLL and the names or ordinals it is asked for.
 #[derive(Debug, Clone)]
 pub struct Dll {
@@ -459,6 +472,62 @@ impl Image {
             out.push(dll);
             at += 20;
         }
+        Ok(out)
+    }
+
+    /// The export directory: what this image offers to whatever loads it.
+    ///
+    /// This exists for one check, and the check is the point: we cross-compile DLLs here, and the
+    /// question after building one is never "did it compile" but "does it export exactly the names
+    /// the title's import table asks for". Read the title's imports, read our DLL's exports, diff
+    /// them. Anything else is hoping the linker spelled our functions the way the title expects.
+    pub fn exports(&self) -> Result<Vec<Export>, Error> {
+        let (dir, size) = self.directory(DIRECTORY_EXPORT);
+        if dir == 0 {
+            return Ok(Vec::new());
+        }
+        let head = self.read_at_rva(dir, 40)?;
+        let ordinal_base = u32::from_le_bytes(rd(head, 16));
+        let n_functions = u32::from_le_bytes(rd(head, 20)) as usize;
+        let n_names = u32::from_le_bytes(rd(head, 24)) as usize;
+        let fns = u32::from_le_bytes(rd(head, 28)) as u64;
+        let names = u32::from_le_bytes(rd(head, 32)) as u64;
+        let ordinals = u32::from_le_bytes(rd(head, 36)) as u64;
+        // A cap before any loop, for the same reason the import walk has one: these counts come from
+        // bytes, and bytes can claim anything.
+        if n_names > 65_536
+            || n_functions > 65_536
+            || fns == 0
+            || (n_names > 0 && (names == 0 || ordinals == 0))
+        {
+            return Err(Error::Overrun {
+                rva: dir,
+                what: "export directory claims counts no real image would carry",
+            });
+        }
+        let mut out = Vec::with_capacity(n_names.min(4096));
+        for i in 0..n_names {
+            let name_rva = u32::from_le_bytes(rd(self.read_at_rva(names + 4 * i as u64, 4)?, 0)) as u64;
+            let two = self.read_at_rva(ordinals + 2 * i as u64, 2)?;
+            let index = u16::from_le_bytes([two[0], two[1]]) as usize;
+            if index >= n_functions {
+                return Err(Error::Overrun {
+                    rva: ordinals,
+                    what: "export name points past the function array",
+                });
+            }
+            let target = u32::from_le_bytes(rd(self.read_at_rva(fns + 4 * index as u64, 4)?, 0)) as u64;
+            // A forwarded entry holds the RVA of a string naming another DLL, not code. Telling the
+            // two apart matters: an export that forwards is not an implementation.
+            let forwarded = size > 0 && target >= dir && target < dir + size as u64;
+            out.push(Export {
+                name: self.string_at(name_rva)?,
+                ordinal: ordinal_base + index as u32,
+                rva: target,
+                forwarded,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
