@@ -121,13 +121,25 @@ aspirational: the title writes with its CPU, the card reads the same pages.
 
 Two things it does not prove, both of which matter:
 
-- **Whether the translation layer is telling the truth about the copy.** Under Wine this went through
-  winevulkan and then D3D12. If winevulkan implements a host-pointer import by uploading the bytes into
-  a D3D12 default resource and re-uploading on use, the test above passes *and* the copy still happens,
-  hidden where our counter cannot see it. The decisive experiment is accounting rather than timing:
-  import something large — 64 MB is far above the noise — and watch whether the card's memory usage
-  grows by that amount when the image is used. Native placement sidesteps the question entirely, which
-  is one more argument for it sitting next to `map_memory_placed` and dma-buf.
+- **Whether a copy hides inside the translation layer.** Worth asking, because the answer is not the
+  one it first looks like. winevulkan translates to the *native* Vulkan driver, not to D3D12 — D3D12
+  only enters when something above builds on it. So the chain here is our code, Wine's `vulkan-1.dll`,
+  winevulkan, and the vendor ICD, and for the import to work at all winevulkan must be passing the host
+  pointer through: it marshals the `pNext` struct and hands the address over, and under Wine a 64-bit
+  guest address **is** the host address, because Wine uses the process's own address space rather than
+  relocating it. That is the reason a pointer the title holds is a pointer the native driver can import.
+
+  Given that, the fourth check above is not merely consistent with zero-copy, it rules out the version
+  of a hidden copy that could arise at bind time: **if the bytes had been uploaded when the memory was
+  imported, the rewrite that happened afterwards would not have been visible.** For a copy to happen
+  per submit instead, winevulkan would have to parse and rewrite command buffers, which it does not do
+  — command recording is a pass-through, and there is no place in it to insert an upload.
+
+  What that leaves, and what the test genuinely cannot exclude, is a copy timed between the submit and
+  the readback, which no test can catch from the CPU side. The direct check is accounting rather than
+  timing, and it is still worth running once: import something far above the noise — 64 MB — and watch
+  whether the card's memory usage grows when the image is used. Native placement makes the question not
+  arise, which joins `map_memory_placed` and dma-buf on that side of the scale.
 - **Pixel correctness under real textures**: mip selection, sRGB views, block-compressed formats,
   depth-stencil. Those are per-format and belong with the resource layer, not here.
 
