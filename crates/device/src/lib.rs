@@ -42,6 +42,7 @@ pub mod allocator;
 pub mod fence;
 pub mod heap;
 pub mod queue;
+pub mod placements;
 pub mod resource;
 
 use kaicom::{self as com, Header, HResult, Iid, Table};

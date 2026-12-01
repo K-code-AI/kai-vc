@@ -75,6 +75,16 @@ pub struct Resource {
 
 const _: () = assert!(std::mem::offset_of!(Resource, header) == 0);
 
+/// Withdraw the placement when the title lets go of the last reference.
+///
+/// `release_boxed` is what reclaims the `Box`, so this runs exactly once per resource — the same moment the
+/// object's memory goes, which is the moment its address stops being ours to describe to anything that asks.
+impl Drop for Resource {
+    fn drop(&mut self) {
+        crate::placements::withdraw(self.address);
+    }
+}
+
 // SAFETY: the assert above puts the header at offset zero, and `create_placed_resource_at_address` is the only
 // place a `Resource` is made, so any pointer the title holds is a `Box` we reclaim on the last release.
 unsafe impl Boxed for Resource {
@@ -394,6 +404,18 @@ pub unsafe extern "system" fn create_placed_resource_at_address(
         return com::E_INVALIDARG;
     }
     let footprint = xg::linear_allocation(&desc).unwrap_or_default();
+    // Recorded before the object is handed over, so an observer that reacts by looking the address up finds the
+    // entry rather than racing the title's own first use of it.
+    crate::placements::record(crate::placements::Placement {
+        address,
+        footprint,
+        dimension: desc.dimension,
+        format: desc.format,
+        width: desc.width,
+        height: desc.height,
+        mips: desc.mips,
+        layout,
+    });
     let resource = Box::new(Resource {
         header: Header::new(&TABLE, 0),
         device: this,
