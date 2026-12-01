@@ -208,9 +208,25 @@ land half a block apart, which is not a texture.
 
 Three things this does not prove, kept in view:
 
-- **Decode correctness.** Creating, importing and binding a BC image is proven; that a shader *decodes*
-  the blocks correctly through an imported linear image is not — the sampling proof was RGBA8. The next
-  check is a solid-colour BC1 and BC3 block written on the CPU and sampled back.
+- **Decode correctness** — now proven too, for BC1 and BC3, by `spike/host-sample-bc.c`. A 16×16 image
+  holds sixteen 4×4 blocks, **each a different colour**, every one exactly representable in RGB565 so the
+  expected byte is arithmetic (the standard top-bit replication) rather than a rounding guess. Endpoints
+  are written equal and every index zero, so a block is one solid colour with no interpolation in the
+  answer, and because no two blocks share a colour a row written at the wrong stride reads back as the
+  wrong colour rather than a plausible gradient. Both formats, all four checks:
+
+  ```text
+  ok    nearest, clamp, texel centres: the shader saw the CPU's bytes, exactly
+  ok    linear, clamp, texel centres: the shader saw the CPU's bytes, exactly
+  ok    nearest, repeat, one width out: the shader saw the CPU's bytes, exactly
+  ok    after a CPU rewrite, with no flush and no copy, the next frame showed the new texels
+  ```
+
+  BC3's expected alpha is 200, which is the endpoint written into the block's alpha sub-block — so that
+  pass also says the alpha block was decoded from our memory rather than defaulted to opaque. Rewriting
+  all sixteen endpoints and re-rendering with nothing flushed came back with the new colours, as it did
+  for RGBA8. What remains unproven is narrower now: BC4/BC5/BC6H/BC7 decode (same mechanism, different
+  bit layouts), and mip selection on a multi-level imported image.
 - **`create` succeeded for ETC2, which supports nothing.** Image creation does not validate usage against
   format features: the feature bits said no and the import said no, and the create said nothing. Do not
   read "created" as "supported" anywhere in this table.

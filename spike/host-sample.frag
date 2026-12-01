@@ -13,6 +13,10 @@
 // The coordinate comes from gl_FragCoord, whose value at a pixel centre is (x + 0.5), divided by the
 // image size: with du and dv at zero that is the centre of texel (x, y) exactly.
 
+#ifndef IMG_SIDE
+#define IMG_SIDE 64.0
+#endif
+
 layout(binding = 0) uniform sampler2D nearest_clamp;
 layout(binding = 1) uniform sampler2D linear_clamp;
 layout(binding = 2) uniform sampler2D nearest_repeat;
@@ -26,7 +30,7 @@ layout(push_constant) uniform Push {
 layout(location = 0) out vec4 out_colour;
 
 void main() {
-    vec2 uv = (gl_FragCoord.xy + vec2(pc.du, pc.dv)) / vec2(64.0, 64.0);
+    vec2 uv = (gl_FragCoord.xy + vec2(pc.du, pc.dv)) / vec2(IMG_SIDE, IMG_SIDE);
     if (pc.mode == 0) {
         out_colour = texture(nearest_clamp, uv);
     } else if (pc.mode == 1) {
