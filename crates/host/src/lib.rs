@@ -376,6 +376,10 @@ mod tests {
 		host.bind(base, 4 * HUGE);
 		let line = host.end_frame();
 		assert!(line.dirty_pages >= 1, "the write landed before the bind and the frame missed it: {line}");
+		assert!(
+			line.not_copied >= HUGE,
+			"the frame saw the write and still did not credit it: {line}"
+		);
 		// And it is not reported again: re-arming is what makes each write count once.
 		host.bind(base, 4 * HUGE);
 		let next = host.end_frame();

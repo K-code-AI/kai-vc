@@ -795,6 +795,47 @@ UFFDIO_REGISTER + arm the range    ok
 write one page, then take()        1 dirty range(s) at +6 MiB (huge page 3)
 ```
 
+## What the live watch costs, and what it costs the huge pages
+
+Two runs of `host/examples/frames`, differing in one thing — whether the binary carries `cap_sys_ptrace`, and
+therefore whether the scan is live. The shape is the reference's: 256 resources, a fifth of them bound each
+frame, and the CPU rewriting **112 MiB every frame**, which is the ~115 MB a frame the copy table puts through
+the host. Agent awake, so treat the times as a floor.
+
+| | watch off | watch live |
+|---|---|---|
+| host bookkeeping per frame | 1.1 µs median, 4.0 µs worst | **65–110 µs median, 78–231 µs worst** |
+| share of a 33.3 ms frame | 0.00% | **0.20–0.33% median, 0.23–0.69% worst** |
+| huge pages in place in the pool | 112 MB of 1024 MB | **0 MB** |
+
+Two watched runs of the same build are reported rather than the better one, because they differed by that much:
+65 µs median on a quiet machine, 110 µs with the agent doing other work. The cost is affordable either way: at the
+reference's own traffic our per-frame host bookkeeping is **two to three tenths of one percent** of the frame
+budget, against the reference's 62,000 µs of `preparing`. That is the number the design needs to be
+able to say, and it says it.
+
+**The second row is the finding, and it is not a cost we chose.** Registering the pool for write-protect
+`UFFDIO_WRITEPROTECT` leaves the kernel with **no transparent huge pages in the range at all** — 112 MB became 0
+MB with the only change being the watch. uffd-wp on anonymous memory installs protection per 4 KiB page, which
+means breaking any huge page it finds and preventing new ones. So the sentence "we watch in 2 MiB pages" is
+about how *we reason and report*, while the kernel's actual protection granularity under the watch is 4 KiB:
+
+- the fault-economics numbers measured at 2 MiB (4 µs a page, 58 faults for the title's real traffic) are the
+  **unwatched-page-granularity** story and do not automatically carry over;
+- the card sampling the pool loses the TLB reach huge pages would have given it.
+
+The way through is a pool the kernel already hands out in huge pages — `MAP_HUGETLB`, where uffd-wp operates at
+huge-page granularity rather than by splitting them — which needs `nr_hugepages` reserved, so it is a privileged
+setup step and the next experiment after this one. What must not happen is shipping the current arrangement and
+describing it as huge-page watching.
+
+The run also shows the credit behaving as specified rather than flatteringly: of 6 720 MiB written across the
+run, **70 MiB was credited as never copied**, because the 22 resources the card binds every frame are written
+every frame and residency **promotes** them into the VRAM cache after its hysteresis — and a promoted resource's
+writes genuinely do cross the link, so they stop earning credit. Worth noting for whoever argues with the
+placement later: that decision sits directly on the measured **1.39 GB/s** outbound copy rate, which is exactly
+what changes when resizable BAR is switched on.
+
 ## Limits, stated honestly
 
 - **Our unified memory is unified in address space, not in access speed.** The console's GPU reads its
