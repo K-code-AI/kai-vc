@@ -41,6 +41,7 @@
 pub mod allocator;
 pub mod command_list;
 pub mod fence;
+pub mod footprints;
 pub mod heap;
 pub mod queue;
 pub mod placements;
@@ -620,6 +621,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[7] = node_count as *const ();
     f[12] = command_list::create_command_list as *const ();
     f[13] = check_feature_support as *const ();
+    f[38] = footprints::copyable_footprints as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
     f[108] = allocation_info2 as *const ();
