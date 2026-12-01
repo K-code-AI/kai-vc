@@ -44,6 +44,44 @@ GB against 11.2 GB free on our card while playing: a 0.5 GB headwind. The copies
 `setcap` sets `AT_SECURE`, which makes the loader ignore `LD_*`. Harmless for a native binary,
 damaging under Wine — so the privileges and the decision to go native are one decision.
 
+### What Wine's Vulkan answers, because the design has to be expressible there
+
+If the layer runs under Wine, every Vulkan call goes through winevulkan, and an extension this driver
+has is worth nothing there unless the translation offers it. Measured by asking the loader the way an
+application does — `crates/pe --example vkext`, wine 11.0, 2026-11-30, device 0 = RTX 5070, 259 device
+extensions offered:
+
+| Extension | Under Wine | What we wanted it for |
+| --- | --- | --- |
+| `VK_EXT_external_memory_host` | **present** | sample host RAM where it lies — the whole design |
+| `VK_EXT_memory_budget` | present | ask how much of the card is really ours |
+| `VK_EXT_memory_priority` | present | say what must stay resident |
+| `VK_EXT_pageable_device_local_memory` | present | let the driver move card memory out |
+| `VK_KHR_external_memory_win32` | present | the Windows-shaped import |
+| `VK_KHR_external_memory_fd` | **absent** | import by fd instead |
+| `VK_EXT_external_memory_dma_buf` | **absent** | import a dma-buf instead |
+| `VK_EXT_map_memory_placed` | **absent** | map a device allocation at an address we chose |
+
+**The load-bearing one survives.** Everything else about the copy-free design can be re-planned; an
+import of host memory cannot, and it is offered. The two import paths we do *not* need survive as
+well, and the ones that cannot cross a Windows API boundary — fd passing, dma-buf — are gone, which is
+the expected shape rather than a surprise.
+
+What is genuinely lost is **`VK_EXT_map_memory_placed`**: letting the driver map an allocation at an
+address we picked is a native-only capability here. It is not needed by the pool (the pool is mapped
+by us, in our own address space, and the card is told where it lies), but it belongs on the native
+side of the placement ledger next to `AT_SECURE`.
+
+**What this does not prove**: that winevulkan marshals `VkImportMemoryHostAddressInfoEXT` and its
+host-allocation handle type through to the driver. An extension being advertised is not a struct being
+copied. That is the pixel-correctness spike's job, under whichever placement we choose.
+
+And a warning about the method that came before this one: `strings` on `winevulkan.dll` yields 253
+`VK_*` names, among them `VK_QCOM_render_pass_shader_resolve` and `VK_NV_optical_flow`, which Wine
+does not implement. Those names come from generated registry tables. Presence of a name there means a
+string was compiled in, and nothing else — it said confidently that dma-buf support was absent and
+host memory absent too, both of which are wrong. Ask the loader.
+
 ### The window into the card is 256 MB, and that is resizable BAR
 
 The CPU can address **256 MiB of the 12 GB at a time**. Two consequences, in opposite directions.
