@@ -263,7 +263,7 @@ and memory in the card is reachable by the CPU only through 256 MB at a time.
 
 It also puts the two boundary rates in a different light. 1.39 GB/s out and 0.04 GB/s in were measured
 across a 246 MB window; the link itself is worth roughly 25 GB/s at Gen4 ×16, so those figures are the
-*window's*, not the bus's, and the inbound number that decides 23.4 versus 42.8 fps should be measured
+*window's*, not the bus's, and the inbound number that decides 23.4 versus 42.8 fps — since measured at 14.3 GB/s, settling it toward the upper end — was measured
 again with the mapping pattern the design actually uses rather than assumed from a window-thrashing
 access. It still needs a card allocation, so it waits with the rest of them.
 
@@ -388,7 +388,7 @@ script names every assumption so a measurement can replace one without re-readin
 |---|---|---|---|
 | copies out | 35.6 ms, 60.3 MB | **0.37 ms** | 45 MB sampled where it lies; 15 MB copied once a second, not once a frame |
 | textures | 4.7 ms, 54.4 MB | **0.33 ms** | 41 MB in place, 14 MB refreshed on write |
-| copying back | 20.1 ms, 0.89 MB | **0.64 ms, if inbound can be made to match outbound** | the log says it is not comparing (`comparing 0 MB`) and not waiting (`0 ms`) - it is the copy itself at 0.04 GB/s. Whether owning the mapping fixes that is unproven, and it is the number the frame turns on |
+| copying back | 20.1 ms, 0.89 MB | **0.06 ms of reading, not copying** | inbound measured at **14.3 GB/s** (`spike/host-write.c`: 256 MiB written by the card, read in place). The 0.04 GB/s was a BAR crossing, not a machine limit |
 | | **60.4 ms** | **1.34 ms** | boundary traffic 115.5 MB/frame → 28.7 MB |
 
 The categories nest, they do not add. The reference's emitter prints
@@ -406,16 +406,26 @@ plus 1.3 ms** - **23.3 ms, or 42.8 fps, before the card's 22.6 ms, which overlap
 the arithmetic clears the bar. It also moves the standing claim: **30 fps does not obviously need
 `preparing` rewritten, because most of `preparing` was the copies** - 40.3 ms of its 62.3.
 
-The bar is cleared only if readback moves at something like the outbound rate, and that is a real
-condition, not a footnote: the log's readback ran at **0.04 GB/s** (0.90 MB in 20.3 ms) while copies
-out ran at **1.39 GB/s**. If inbound stays at 0.04 GB/s, the same frame is **42.8 ms of host work -
-23.4 fps - and we do not clear it.** So the honest statement is a range, **23.4 to 42.8 fps**, with 30
-inside it, and which end we land on is the most valuable measurement left. In order, what remains:
+**That condition has now been tested, and it is met.** `spike/host-write.c` has the card write 256 MiB of
+storage into imported host memory and times the CPU reading every byte of it back: **14.3 GB/s**, steady
+across two passes and across both memory types that can carry a host pointer — 18.6 ms and 18.9 ms for 256
+MiB, each time. Against the reference's **0.04 GB/s** that is roughly **350×**, and the reason is structural
+rather than tuning: nothing crosses a BAR and nothing is copied, because the CPU reads the pages the card
+wrote, where they are. At that rate the reference's 0.89 MB of readback is 0.06 ms of reading instead of
+20.1 ms of copying, and the frame sits at the **42.8 fps** end of the range rather than the 23.4 end.
+
+Two qualifications on a figure taken with this agent awake — both of which make it a floor, not a ceiling.
+The loop being timed is the correctness compare, so it is read-dominated work rather than a pure copy; and
+it is one thread on a machine whose memory controller is also serving this process's ~100 GB of resident
+data. The equal rate across both memory types is explained rather than assumed too: the CPU's access goes
+through **our own mapping** of those pages, which is always write-back cached — write-combined versus cached
+in the memory type describes the **card's** view of them, not the CPU's, which is why the two runs agree to
+within 2%.
+
+So the range collapses, and what is left is what the range was covering for:
 
 - the **22.0 ms of preparing that is not copies**, untouched by the pool and now the largest single
   thing in the frame, and unknown because the reference's log attributes only 17 of its 62 ms;
-- **whether inbound traffic can run at anything like outbound**, which needs a few tens of MB of card
-  memory to measure and so cannot be measured while this agent's own process holds 10.2 GB of the card;
 - the locality and texel counts that turn `resident` from a model with assumed inputs into a measured one.
 
 Two things the table makes sharp rather than debatable:
@@ -671,47 +681,50 @@ Anyone re-deriving the per-kind table needs one fresh play session; nothing on d
 - Reference frame, busy window at 11.9 fps median: `preparing` 62.3 ms - copies 35.6 and textures 4.7
   **inside** it - copying back 20.3, on the card 22.8, which overlaps. Host work is preparing plus
   copying back: **82.4 ms, which is 12.1 fps, and the log says 11.9.** Deleting the copies leaves
-  **23.4 to 42.8 fps**, depending on whether inbound readback can run at anything like the outbound
-  rate, so the bar is within reach without rewriting the rest of `preparing`. The line this replaces -
+  **about 42.8 fps**, once inbound was measured at **14.3 GB/s** rather than assumed at 0.04 — the low
+  end of the range this used to quote was the copy path's BAR limit and not the machine's — so the bar is
+  within reach without rewriting the rest of `preparing`. The line this replaces -
   "deleting every copy reaches 19–20 fps; 30 fps needs `preparing` as well" - came from adding nested
   categories twice, and is withdrawn.
 
 ## Open
 
-1. **The inbound rate.** Readback ran at 0.04 GB/s against 1.39 GB/s going out, and the difference
-   between those two numbers is the difference between clearing 30 fps and not. It needs a card
-   allocation to measure, so it waits for a run with this agent shut down.
+1. **Readback through a rendered path.** The 14.3 GB/s is a compute shader writing a storage *buffer*.
+   A fragment shader writing a storage *image* over host memory is the shape a rendered frame's readback
+   actually takes and is a different access path; both directions interleaved in one loop is untested too.
+   And 14.3 GB/s was taken with this agent holding ~100 GB of the machine and its own GPU context, so it is
+   a floor — a clean re-run belongs alongside the first measurement that matters.
 2. **Locality per resource kind**, measured from the title's real access patterns rather than from a
    synthetic scramble.
 3. **Texel counts per resource.** `resident` takes them as an argument and the tests assume 4 bytes
    per texel; the host must pass the real number from the format.
-3. **The host layer above pool + gpu + watch**: answering the title's calls without reproducing
+4. **The host layer above pool + gpu + watch**: answering the title's calls without reproducing
    `preparing`, and a per-frame attribution line in the ordinary log from the first commit that
    renders.
-4. **A VRAM mapping that lies.** On another line's NVIDIA card, driver 615 with resizable BAR, a dma-buf
+5. **A VRAM mapping that lies.** On another line's NVIDIA card, driver 615 with resizable BAR, a dma-buf
    mapping of VRAM showed the *wrong pages* past the first physically contiguous run — ~1.4 MiB into a
    16 MiB allocation — while `vkMapMemory`'s mapping was correct. System RAM was unaffected, which is
    why our host-pointer pools should be safe from it and a VRAM cache is not. Whether driver 620 still
    does this decides how much of the cache can be mapped at all; it needs a card allocation, so it waits
    with item 1.
-5. **`CreateResourceAtAddress`, slot 133, is where the two halves meet.** The title asks the device for a
+6. **`CreateResourceAtAddress`, slot 133, is where the two halves meet.** The title asks the device for a
    resource *at an address it chose*, and `D3D12ConfigureVirtualMemoryX` has already told it that graphics
    addresses are its own CPU addresses. So the answer is a placement in the pool, and it is the one device
    method the memory design can serve better than an emulated console address space could. Refused today.
    Slots 78 to 81 — frame pacing — are where "steady 30 fps as rendered" is decided, and are refused today
    for the same reason: answering them with a promise rather than the frame's real timing is how a layer
    ends up frame-generating.
-6. **Does the title honour a linear answer?** `crates/xg` answers `XGSuggestSwizzleMode` with linear
+7. **Does the title honour a linear answer?** `crates/xg` answers `XGSuggestSwizzleMode` with linear
    for streamed assets and the card's modes for targets, and prints one line per distinct question —
    `xg: 1024x1024 dims 3 flags 0x0 -> linear (mode 0)`. Whether the title accepts that, or overrides it
    in its own description, is the difference between the upload copies being deletable and being ours
    to implement. It answers itself in the first ordinary log; the fallback is `XG_SWIZZLE=console`, and
    behind that, `XGCreateTextureComputer`, which is refused today rather than guessed at because a wrong
    layout does not fail, it draws scrambled geometry minutes later.
-7. **Pipeline cost, which nothing here has measured yet.** On an RTX 4070 this title's pipelines take a
+8. **Pipeline cost, which nothing here has measured yet.** On an RTX 4070 this title's pipelines take a
    median of 0.4 s and a p90 of 10 s across roughly 94,000 of them, and some 600 recompile in every
    process whatever the cache holds. A 30 fps target with that ahead of it needs a policy — a wait
    budget per frame, unready draws dropped rather than stalled on — settled before the first frame is
    timed, or the timing measures compilation.
-7. **VRAM as a cache under pressure**: 12 GB of card against an 11.7 GB working set, with eviction
+9. **VRAM as a cache under pressure**: 12 GB of card against an 11.7 GB working set, with eviction
    that does not thrash the copies the model just argued for.

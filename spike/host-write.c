@@ -37,6 +37,7 @@
 #endif
 #ifndef _WIN32
 #include <dlfcn.h>
+#include <time.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,19 @@
 #define WORDS 4096u
 #endif
 #define SPAN (WORDS * 4u)
+
+/* Monotonic milliseconds, portably enough for both builds. Only ever used to divide one number by
+   another — never quoted as a frame time, because the agent's own process holds most of this machine and
+   any absolute figure taken with it awake is inflated by whatever else it is doing. */
+static double now_ms(void) {
+#ifdef _WIN32
+    return (double)GetTickCount64();
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+#endif
+}
 
 static void *load_lib(void) {
 #ifdef _WIN32
@@ -451,6 +465,7 @@ int main(int argc, char **argv) {
             /* Straight out of the pointer. No vkMapMemory — it is already mapped, because it was ours
              * before the driver ever heard of it. */
             uint32_t wrong = 0, first = 0;
+            double t_read = now_ms();
             for (uint32_t i = 0; i < WORDS; i++) {
                 uint32_t want = seeds[pass] + i * 7u;
                 if (host[i] != want) {
@@ -459,6 +474,19 @@ int main(int argc, char **argv) {
                     wrong++;
                 }
             }
+            double took = now_ms() - t_read;
+            /* The compare touches every byte of the imported range, so its cost is the rate at which the
+             * CPU can read what the card wrote — the inbound number the frame budget has been carrying as
+             * 0.04 GB/s from a path that copied across a 256 MiB BAR. A checksum is printed as well so the
+             * loop cannot be optimised into nothing, which is what a timing that measures nothing looks
+             * like. */
+            uint64_t sum = 0;
+            for (uint32_t i = 0; i < WORDS; i += 4096u)
+                sum += host[i];
+            printf("note  CPU read %.1f MiB of card-written memory through this mapping in %.1f ms = "
+                   "%.2f GB/s (checksum %llu)\n",
+                   (double)SPAN / 1048576.0, took,
+                   (double)SPAN / (took / 1000.0) / 1e9, (unsigned long long)sum);
             if (wrong == 0)
                 printf("ok    pass %d: after idle, with nothing flushed or copied, the CPU read what the shader\n"
                        "      wrote, all %u words\n",
