@@ -96,10 +96,52 @@ the same run, each of which changes the plan:
   `VK_ERROR_FEATURE_NOT_PRESENT` when skipped). A design that consulted that query before importing
   would conclude the import is unavailable. Do not gate on it; try the import.
 
-**What is still not proven**: sampling *in a shader* — filtering, addressing and format interpretation
-on an imported image. The proof above goes through a copy, which exercises the import and the GPU's read
-of our pages but not the texture unit. That is the next thing to pin, and it needs a rendered frame, so
-it belongs with the first frame rather than with this spike.
+#### A shader samples it, and sees the CPU's later writes
+
+`spike/host-sample.c` renders a frame — one triangle, one fragment shader, one `SAMPLED` linear image
+bound over a `VirtualAlloc`'d host allocation — and reads the result back. The texel pattern is
+`R = column, G = row, B = constant`, so a wrong row pitch smears diagonally, a transpose swaps R and G,
+and a half-texel offset shifts the gradient by one; nothing subtle can pass.
+
+```text
+ok    SAMPLED linear image bound over the host allocation, memory type 2, 16384 bytes
+ok    nearest, clamp, texel centres: the shader saw the CPU's bytes, exactly
+ok    linear, clamp, texel centres: the shader saw the CPU's bytes, exactly
+ok    nearest, repeat, one width out: the shader saw the CPU's bytes, exactly
+ok    after a CPU rewrite, with no flush and no copy, the next frame showed the new texels
+
+PASS  a shader samples the title's memory and sees the CPU's later writes
+```
+
+The last line is the one the design stands on. Between the fourth and fifth checks the CPU rewrote the
+host memory and **nothing** happened in Vulkan — no `vkFlushMappedMemoryRanges` (there is no Vulkan
+mapping to flush), no invalidate, no copy, no re-bind, no pipeline barrier — and the next submit showed
+the new texels. That is what makes "the copies are deleted, not shrunk" expressible rather than
+aspirational: the title writes with its CPU, the card reads the same pages.
+
+Two things it does not prove, both of which matter:
+
+- **Whether the translation layer is telling the truth about the copy.** Under Wine this went through
+  winevulkan and then D3D12. If winevulkan implements a host-pointer import by uploading the bytes into
+  a D3D12 default resource and re-uploading on use, the test above passes *and* the copy still happens,
+  hidden where our counter cannot see it. The decisive experiment is accounting rather than timing:
+  import something large — 64 MB is far above the noise — and watch whether the card's memory usage
+  grows by that amount when the image is used. Native placement sidesteps the question entirely, which
+  is one more argument for it sitting next to `map_memory_placed` and dma-buf.
+- **Pixel correctness under real textures**: mip selection, sRGB views, block-compressed formats,
+  depth-stencil. Those are per-format and belong with the resource layer, not here.
+
+Build it with `glslc` on the two shader sources and a header of the SPIR-V bytes, then MinGW:
+
+```sh
+glslc -O spike/host-sample.vert -o /tmp/vert.spv && glslc -O spike/host-sample.frag -o /tmp/frag.spv
+# …emit both as C arrays into spike/sample-shaders.h (the header is generated, not committed)…
+x86_64-w64-mingw32-gcc -O2 -Wall -I/tmp/vkhdr -Ispike -o /tmp/host-sample.exe spike/host-sample.c
+```
+
+Two API details cost a build each, so they are written down: `vkCmdBindDescriptorSets` takes
+`dynamicOffsetCount` **and** `pDynamicOffsets`, eight arguments, and the topology enum is
+`VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST`, not `VK_PIPELINE_TOPOLOGY_*`.
 
 And a warning about the method that came before this one: `strings` on `winevulkan.dll` yields 253
 `VK_*` names, among them `VK_QCOM_render_pass_shader_resolve` and `VK_NV_optical_flow`, which Wine
