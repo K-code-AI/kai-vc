@@ -214,6 +214,12 @@ mod tests {
     /// one take turns — the same reason the page-pool tests do. Without this, one test's install lands inside
     /// another's window and its callback writes into the other's log: a real failure of the test, not of the
     /// ledger, which is exactly what happened when these two first ran side by side.
+    ///
+    /// **Taking turns is not enough, and believing that cost a flake.** The turn only keeps the observer tests
+    /// off each other; the rest of the suite goes on placing and releasing resources on other threads the whole
+    /// time an observer is installed, because that is what the ledger is for. So an observer must also ignore
+    /// every notification that is not about its own address. The version of this that counted notifications
+    /// instead of matching addresses passed for days and failed on a loaded machine — see `WATCH` below.
     static TURN: Mutex<()> = Mutex::new(());
 
     fn observer_turn() -> std::sync::MutexGuard<'static, ()> {
@@ -268,17 +274,26 @@ mod tests {
         // The point of notifying outside the lock: a host that reacts to a placement looks it up. Under a
         // design that notified while holding the lock, this deadlocked the thread — and it was inside the
         // title's own create call, so the title would have hung with it.
+        static WATCH: AtomicU64 = AtomicU64::new(0);
         static FOUND: AtomicU64 = AtomicU64::new(0);
         fn look(change: Change, p: Placement) {
-            if change == Change::Placed && super::at(p.address).is_some() {
+            // This test's address and nothing else. The observer is global, so a resource test on another thread
+            // placing its own resource calls this callback too; counting those made the expected count grow on a
+            // busy machine, which was a wrong test rather than a wrong ledger.
+            if change == Change::Placed
+                && p.address == WATCH.load(Ordering::Relaxed)
+                && super::at(p.address).is_some()
+            {
                 FOUND.fetch_add(1, Ordering::Relaxed);
             }
         }
         observe(Some(look));
         let at = next_address();
+        WATCH.store(at, Ordering::Relaxed);
         record(placement(at));
         withdraw(at);
         observe(None);
+        WATCH.store(0, Ordering::Relaxed);
         assert_eq!(FOUND.load(Ordering::Relaxed), 1, "the entry was there for the observer to find");
     }
 
