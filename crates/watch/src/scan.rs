@@ -69,6 +69,28 @@ impl Scan {
 		unsafe { *((addr as *mut u8).cast::<u8>()) = 0 };
 		let uffd = open_uffd_with(FEATURE_WP_ASYNC | FEATURE_WP_UNPOPULATED)?;
 
+		// **The order here is the whole trick, and it is not obvious.** A binary that carries
+		// `cap_sys_ptrace` as a file capability is loaded `secureexec`, which makes the process
+		// non-dumpable, which takes `/proc/self/pagemap` away from us — and the scan reads pagemap to see
+		// the protection bit. So the two halves of this mechanism refuse each other: without the capability
+		// the user fault descriptor cannot be opened, with it the pagemap cannot be read.
+		//
+		// Opening the descriptor first and asking for dumpability back afterwards keeps both, because the
+		// descriptor is already ours and does not need the capability again. This is the self-acquired half
+		// of the privilege: no sysctl flipped for the whole system, no setuid, nothing inherited.
+		//
+		// What it costs is stated plainly: a dumpable process can be ptraced by its own user, so a process
+		// that holds `cap_sys_ptrace` and is also dumpable is one the same user can attach to. For a layer
+		// whose threat model is a game and its own launcher, that is the trade being made; a distribution
+		// would decide differently, and the alternative is the sysctl.
+		//
+		// Only attempted when we are not already dumpable, so an ordinary unprivileged run is untouched.
+		if unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) } != 1 {
+			// SAFETY: `PR_SET_DUMPABLE` with a one-argument value; the kernel's own semantics decide whether
+			// it is allowed, and a refusal is not fatal — the pagemap read below will say so if it matters.
+			unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+		}
+
 		let mut reg = UffdioRegister {
 			range: UffdioRange { start: addr as u64, len: len as u64 },
 			mode: UFFDIO_REGISTER_MODE_WP,

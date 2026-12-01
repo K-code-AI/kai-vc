@@ -753,6 +753,48 @@ against 23552 for a 64x64 `rgba8` chain). Deliberate: we are describing memory t
 a tiling we cannot read would be paying twice.
 
 
+## Getting the watch: one capability, and the order it has to be taken in
+
+The write-watch needs `userfaultfd`, and `vm.unprivileged_userfaultfd` is `0` here, so an ordinary process is
+refused. The gate is not only the sysctl: the kernel also lets a holder of **`CAP_SYS_PTRACE`** open the
+descriptor. Measured on this machine — `cargo build --offline --example who-watches -p watch`, then
+`sudo setcap cap_sys_ptrace+ep` on the built binary (logged in `SUDO.md`; removed again afterwards) — taking the
+capability on our own binary works and the sysctl stays hardened.
+
+**Then it fails one step later, for a reason nobody would guess.** A binary loaded with file capabilities is
+`secureexec`, which makes the process **non-dumpable**, which takes `/proc/self/pagemap` away — and the scan
+reads pagemap to see the write-protect bit. The two halves of the mechanism refuse each other:
+
+```
+without cap_sys_ptrace : open userfaultfd  REFUSED (EPERM)      pagemap  ok
+with cap_sys_ptrace    : open userfaultfd  ok                    pagemap  REFUSED (EACCES)
+```
+
+The fix is an order, not a permission: **open the user fault descriptor first, while the capability is live,
+then `prctl(PR_SET_DUMPABLE, 1)`, then open the pagemap.** The descriptor is already ours and does not ask for
+the capability again. `watch::scan::Scan::new` does exactly this and says so at the line where it happens.
+
+The cost is stated rather than skipped: a dumpable process holding a capability can be **ptraced by its own
+user**. For a layer whose threat model is a game and its own launcher that is the trade being made; a shipped
+product would weigh it differently, and the alternative — the sysctl — is a system-wide weakening instead of a
+per-binary one.
+
+Two operational facts worth knowing before anyone spends an afternoon on this:
+
+- **A rebuild clears file capabilities.** `cargo build` writes a new inode, so the `setcap` has to be re-applied
+  after every build. That is why the ordinary test run is unprivileged and why the tests assert both modes:
+  watched reports what the scan saw, unwatched reports declared writes and prints `watch NONE`.
+- With the capability applied, the host suite passes with the watch **on** — including the test that a write
+  before a bind is seen by that frame, which cannot pass without a real scan. The probe prints the whole chain
+  and ends with the question the design asks:
+
+```
+open userfaultfd (WP, async)       ok
+open /proc/self/pagemap            ok
+UFFDIO_REGISTER + arm the range    ok
+write one page, then take()        1 dirty range(s) at +6 MiB (huge page 3)
+```
+
 ## Limits, stated honestly
 
 - **Our unified memory is unified in address space, not in access speed.** The console's GPU reads its

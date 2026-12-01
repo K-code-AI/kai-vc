@@ -171,8 +171,11 @@ impl Host {
 			// written once a second is written every frame, and talk it out of a copy it should make.
 			let dirty = scan.take(addr, len).unwrap_or_default();
 			if !dirty.is_empty() {
+				// Pages counted per range, not as one division of the total: a scan can report two separate
+				// runs, and dividing their sum rounds the pair down once instead of each. This was changed by
+				// accident while adding the credit below, which is what the watched test would have caught.
 				let written = dirty.iter().map(|d| d.len).sum::<usize>();
-				self.dirty_pages += written / HUGE;
+				self.dirty_pages += dirty.iter().map(|d| d.len / HUGE).sum::<usize>();
 				self.dirty_bytes += written;
 				self.credit(tier, written);
 				self.resident.note_written(&dirty);
