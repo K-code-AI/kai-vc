@@ -109,6 +109,8 @@ pub struct State<B: Backing> {
     /// twice. A `Vec` rather than a map: the count here is in the thousands, and a lookup table that
     /// grows without bound is how a title's leak becomes ours.
     live: Vec<(usize, usize)>,
+    /// Allocations refused at the limit, counted so the log says it a handful of times and then stops.
+    refusals: u32,
 }
 
 impl<B: Backing> State<B> {
@@ -117,6 +119,7 @@ impl<B: Backing> State<B> {
             ledger,
             backing,
             live: Vec::new(),
+            refusals: 0,
         }
     }
 
@@ -131,12 +134,42 @@ impl<B: Backing> State<B> {
         let addr = self.backing.reserve(size, align.max(HUGE))?;
         if !self.ledger.allocate(size) {
             // The ledger is the ceiling the title has been told about. Going past it would make the
-            // number we report meaningless, so the reservation goes straight back.
+            // number we report meaningless, so the reservation goes straight back — and is said out
+            // loud, because the limit we now report is the console's, and only the log will tell us
+            // whether the title hits a ceiling a Series S would have let through.
+            self.note_refusal(size);
             self.backing.release(addr, size);
             return None;
         }
         self.live.push((addr, size));
         Some(addr)
+    }
+
+    /// A refusal at the reported ceiling, said the first few times with both numbers in it.
+    ///
+    /// This is the whole reason the limit can be the console's honest figure instead of a generous
+    /// one: if the title is stopped somewhere a Series S would have let it pass, that shows up here
+    /// with the size it asked for and where it stood, and nobody has to guess. Capped because a title
+    /// that retries every frame would otherwise bury everything else the layer says.
+    fn note_refusal(&mut self, asked: usize) {
+        self.refusals = self.refusals.saturating_add(1);
+        if self.refusals <= 8 {
+            println!(
+                "xmem: refused {asked} bytes; the title is at {} MiB of the {} MiB it was told{}",
+                self.ledger.title_used() >> 20,
+                self.ledger.title_limit() >> 20,
+                if self.refusals == 8 {
+                    " — further refusals are counted silently"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    /// How many allocations have been refused at the ceiling. For the tests.
+    pub fn refusals(&self) -> u32 {
+        self.refusals
     }
 
     /// Shared by both frees. False when the address was never ours.
@@ -220,9 +253,20 @@ fn state() -> Option<&'static Shared> {
     #[cfg(all(windows, feature = "dll"))]
     {
         Some(DEFAULT.get_or_init(|| {
+            let title = limit_bytes("XMEM_TITLE_LIMIT_MB", SERIES_S_TITLE_MIB);
+            let gpu = limit_bytes("XMEM_GPU_LIMIT_MB", SERIES_S_GPU_OPTIMAL_MIB);
+            println!(
+                "xmem: reporting a Series S - {} MiB of title memory, {} GPU-optimal tier{}",
+                title >> 20,
+                if gpu == 0 { "no" } else { "a" },
+                if title != SERIES_S_TITLE_MIB << 20 {
+                    ", which is NOT the console figure"
+                } else {
+                    ""
+                }
+            );
             Mutex::new(State::new(
-                Ledger::new(limit_bytes("XMEM_TITLE_LIMIT_MB", 13_824),
-                            limit_bytes("XMEM_GPU_LIMIT_MB", 6_144)),
+                Ledger::new(title, gpu),
                 Box::new(crate::windows::VirtualBacking::new()),
             ))
         }))
@@ -230,6 +274,31 @@ fn state() -> Option<&'static Shared> {
     #[cfg(not(all(windows, feature = "dll")))]
     None
 }
+
+/// The title-memory figure a Series S reports, in MiB.
+///
+/// This is the console's number for the console-mode profile — 7,776 MiB — not a capacity we chose.
+/// It used to be 13,824 here, which was a number that made our own memory easy rather than a number
+/// the title would ever see on the machine we are matching: with the card tier added on top, a title
+/// was being told it had two and a half times a Series S's budget, and a title told it has room
+/// streams more, keeps higher mip levels and pushes level-of-detail further. That is a visual change
+/// bought with an accounting convenience.
+///
+/// What we can actually back is a separate question and the pool answers it: with 128 GB of host RAM
+/// the limit is never the thing that stops an allocation succeeding, so reporting the console's number
+/// costs nothing except the pretence. If the title is refused somewhere a Series S would not refuse
+/// it, the refusal is logged with both numbers and we will know, rather than having hidden the
+/// discrepancy by handing out more.
+pub const SERIES_S_TITLE_MIB: usize = 7_776;
+
+/// The GPU-optimal tier a Series S reports: there is not one. Series X has 10 GiB; Series S titles
+/// get a single range, and the figure here is the console's `0`.
+///
+/// Our card tier still exists and still does its work — it is just no longer shown in the two
+/// `gpu_optimal` fields, because on the console we are matching a title never sees a fast tier and so
+/// never makes decisions about one. Residency is our business; the title's picture is the parity
+/// surface.
+pub const SERIES_S_GPU_OPTIMAL_MIB: usize = 0;
 
 /// The limits the title is told, in bytes, from the environment with a working default.
 ///
@@ -769,4 +838,33 @@ mod tests {
     // would only ever report that the compiler agreed with itself.
     const _: () = assert!(MAX_PAGES < 4 << 20);
     const _: () = assert!(MAX_REQUEST < usize::MAX / 2);
+
+    #[test]
+    fn the_title_is_told_the_console_s_series_s_figures() {
+        let mut ledger = Ledger::new(SERIES_S_TITLE_MIB << 20, SERIES_S_GPU_OPTIMAL_MIB);
+        assert_eq!(ledger.title_limit(), 7_776 << 20);
+        assert_eq!(ledger.gpu_limit(), 0, "a Series S has no fast tier to report");
+        // A tier with no room cannot be shown holding anything, so the residency note that follows it
+        // is clamped rather than allowed to invent a picture of memory the title was never told about.
+        ledger.note_gpu_used(4 << 30);
+        assert_eq!(ledger.gpu_used(), 0);
+        // And the ceiling really is the ceiling: one page past it is refused.
+        assert!(ledger.allocate(ledger.title_limit()));
+        assert!(!ledger.allocate(HUGE));
+    }
+
+    #[test]
+    fn a_refusal_at_the_ceiling_commits_nothing_and_is_counted() {
+        let mut state = State::new(Ledger::new(4 * HUGE, 0), Arena::new());
+        assert_eq!(state.alloc(HUGE, HUGE), Some(0x2000_0000));
+        let (before, live) = (state.ledger.title_used(), state.live.len());
+        // Four times the whole ceiling, asked for at once.
+        assert_eq!(state.alloc(4 * HUGE, HUGE), None);
+        assert_eq!(state.ledger.title_used(), before, "a refusal commits nothing");
+        assert_eq!(state.live.len(), live, "and leaves nothing outstanding");
+        assert_eq!(state.refusals(), 1, "and is said, because this is where a console would have said nothing");
+        // The first refusal does not poison the ledger: room is still there for what fits.
+        assert!(state.alloc(HUGE, HUGE).is_some());
+        assert_eq!(state.refusals(), 1);
+    }
 }

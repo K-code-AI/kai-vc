@@ -20,6 +20,13 @@
 //! concludes it is far over budget - which shows up as distant detail that never arrives, and gets
 //! debugged as a rendering bug.
 //!
+//! The figures on the other side of that honesty are the console's. The title is told 7,776 MiB of
+//! title memory and no GPU-optimal tier, which is what a Series S says; the earlier default of 13.5 GB
+//! plus a 6 GB card tier was two and a half times a Series S's budget, and a title that believes it has
+//! that streams more, keeps higher mips and pushes detail further — a visual change bought with an
+//! accounting convenience. What we can back is a different question with a different answer (128 GB),
+//! and the pool answers it; the reported number is the parity surface, not the capacity.
+//!
 //! So this crate keeps its own ledger and answers from it. The title's use is what the title
 //! allocated through us, nothing else: not our heap, not the card's pages, not the pool's slack.
 //! And the two `gpu_optimal` fields, which on console are the fast memory class, are where **our

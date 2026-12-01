@@ -187,6 +187,31 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
 
+## What a Series S tells a title, and why the number is a visual one
+
+`XMemGetWorkingSetStatistics` is not diagnostics. A title budgets streaming, mip levels and
+level-of-detail switches from what it is told there, so the reported figures change the game's *look*
+before a single frame is drawn.
+
+The console's figures, from an implementation that runs this same title:
+
+| Console | Title memory (GPU-optimal, standard) |
+| --- | --- |
+| Series X | 10 GiB, 3.5 GiB |
+| Series S | **none**, **7,776 MiB** |
+
+A Series S has no GPU-optimal tier at all. This layer used to report 13,824 MiB of title memory plus a
+6,144 MiB card tier — two and a half times a Series S's budget, bought because it made our own memory
+accounting easy. A title that believes it has that streams more, keeps higher mips and pushes detail
+further, which is a visual difference dressed as an accounting choice. It now reports the console's
+numbers, pinned by a test so the next change is deliberate.
+
+**What we can back is a separate question with a separate answer**: with 128 GB of host RAM the limit is
+never what stops an allocation, so reporting the console's number costs nothing but the pretence. The
+ceiling still refuses, and every refusal is logged with the size asked for and where the title stood —
+which is what makes an honest limit safe. If the title is stopped somewhere a Series S would have let it
+pass, the log says so instead of the discrepancy being hidden by handing out more.
+
 ## The import surface is closed: 587 bindings, all of them found
 
 The title binds **587 functions across 68 DLLs**. With the seven DLLs this layer builds staged next to it,
