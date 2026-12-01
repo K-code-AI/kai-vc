@@ -40,6 +40,7 @@
 
 pub mod allocator;
 pub mod command_list;
+pub mod descriptors;
 pub mod fence;
 pub mod footprints;
 pub mod heap;
@@ -622,6 +623,14 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[12] = command_list::create_command_list as *const ();
     f[13] = check_feature_support as *const ();
     f[38] = footprints::copyable_footprints as *const ();
+    f[17] = descriptors::create_constant_buffer_view as *const ();
+    f[18] = descriptors::create_shader_resource_view as *const ();
+    f[19] = descriptors::create_unordered_access_view as *const ();
+    f[20] = descriptors::create_render_target_view as *const ();
+    f[21] = descriptors::create_depth_stencil_view as *const ();
+    f[22] = descriptors::create_sampler as *const ();
+    f[23] = descriptors::copy_descriptors as *const ();
+    f[24] = descriptors::copy_descriptors_simple as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
     f[108] = allocation_info2 as *const ();

@@ -33,6 +33,8 @@
 //! have been a silent mismatch: the title would read uninitialised `RAX` as a pointer.
 
 use crate::{descriptor_increment, get_private_data, set_private_data_interface, set_name, set_private_data};
+use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
 use kaicom::{self as com, Boxed, Header, HResult, Iid, Table};
 use std::ffi::c_void;
 
@@ -90,6 +92,67 @@ pub struct Heap {
     increment: u32,
     /// The descriptors themselves. Never resized: the title holds pointers into it.
     memory: Vec<u8>,
+}
+
+/// Where the live descriptor heaps are, so a handle can be traced back to the heap it belongs to.
+///
+/// A descriptor handle is an address, and an address on its own says nothing: not which heap, not what kind,
+/// not whether it is even inside one. Every call in [`crate::descriptors`] asks this map before it writes, and
+/// a handle it cannot place is refused. That is the difference between a layer that notices a title's stray
+/// pointer and one that quietly builds a binding out of it — and, with a table keyed by handle, the difference
+/// between a bounded record set and one that grows without limit on a bug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// The first byte of the heap's memory, which is also the handle `GetCPUDescriptorHandleForHeapStart`
+    /// returns for it.
+    pub base: usize,
+    /// Bytes in the heap, so the end of a valid range is knowable rather than assumed.
+    pub len: usize,
+    /// 0 constant buffer, 1 sampler, 2 shader resource and unordered access, 3 render target and depth.
+    pub kind: u32,
+    /// The stride slot 15 published for that kind, which is what the title strides by.
+    pub increment: u32,
+}
+
+fn spans() -> &'static RwLock<BTreeMap<usize, Span>> {
+    static SPANS: OnceLock<RwLock<BTreeMap<usize, Span>>> = OnceLock::new();
+    SPANS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// The heap containing `handle`, if any.
+///
+/// A read lock, not a mutex: this is asked on every descriptor the title creates, and the set of heaps changes
+/// only when one is made or released.
+pub fn locate(handle: u64) -> Option<Span> {
+    let at = usize::try_from(handle).ok()?;
+    let table = spans().read().unwrap_or_else(|p| p.into_inner());
+    let (_, span) = table.range(..=at).next_back()?;
+    // Subtraction cannot underflow: `range(..=at)` guarantees `base <= at`.
+    (at - span.base < span.len).then_some(*span)
+}
+
+/// How many heaps are live, which is how a test says a heap was withdrawn rather than assuming it.
+pub fn live() -> usize {
+    spans().read().unwrap_or_else(|p| p.into_inner()).len()
+}
+
+fn register(span: Span) {
+    spans().write().unwrap_or_else(|p| p.into_inner()).insert(span.base, span);
+}
+
+fn withdraw(base: usize) {
+    spans().write().unwrap_or_else(|p| p.into_inner()).remove(&base);
+}
+
+// A heap's records and its span both describe memory this object owns, so both go when it does. A record left
+// behind a freed heap is a binding whose key is an address the allocator will hand to the next heap, and the
+// title would get a descriptor it never asked for.
+impl Drop for Heap {
+    fn drop(&mut self) {
+        let base = self.memory.as_ptr() as usize;
+        withdraw(base);
+        crate::descriptors::withdraw(base, self.memory.len());
+    }
 }
 
 // SAFETY: the header is the first field, which is what the trait asks for.
@@ -307,7 +370,12 @@ pub unsafe extern "system" fn create_descriptor_heap(
         // resource that no longer exists.
         memory: vec![0u8; bytes],
     });
+    // The vector's buffer, not the box: the box moves into the raw pointer below and the buffer does not, and
+    // the buffer is what a handle points into.
+    let base = heap.memory.as_ptr() as usize;
+    let span = Span { base, len: heap.memory.len(), kind: desc.kind, increment };
     let obj = Box::into_raw(heap);
+    register(span);
     // SAFETY: the header belongs to the object we just made.
     unsafe { com::add_ref(obj as *const Header) };
     *slot = obj as *mut c_void;
