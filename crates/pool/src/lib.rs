@@ -14,6 +14,7 @@ use std::io;
 use std::ptr::NonNull;
 
 pub mod registry;
+pub mod resources;
 
 /// The granularity everything here is reasoned about in: a transparent huge page.
 pub const HUGE: usize = 2 << 20;
