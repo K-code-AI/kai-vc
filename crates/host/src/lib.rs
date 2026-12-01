@@ -16,7 +16,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use pool::{Locality, Pool, HUGE};
-use resident::{FrameReport, Model, Residency};
+use resident::{FrameReport, Model, Residency, Tier};
 use watch::scan::Scan;
 
 /// What one frame cost and changed. This is the row the ordinary log writes.
@@ -35,6 +35,10 @@ pub struct FrameLine {
 	pub boundary_bytes: usize,
 	/// Entries reconsidered - the touched ones, never the whole table.
 	pub considered: usize,
+	/// Bytes the CPU wrote into a resource the card samples **in place**, which is traffic that never
+	/// crosses the link. The baseline to compare against is the reference line's measured copy volume —
+	/// 48.6 MB a frame out of the CPU at 1.79 GB/s — because this number is that table deleted.
+	pub not_copied: usize,
 	/// Whether the pool is being watched. Unwatched is a degraded mode, not a normal one, and it
 	/// belongs in every line while it lasts.
 	pub watched: bool,
@@ -45,7 +49,7 @@ impl std::fmt::Display for FrameLine {
 		write!(
 			f,
 			"frame {:>6}: host {:>7.1} us | bound {:>4} | dirty {:>4} pages {:>5} MB | moves {} \
-			 ({:>4} KB) | considered {:>4} | watch {}",
+			 ({:>4} KB) | considered {:>4} | not copied {:>6.1} MB | watch {}",
 			self.frame,
 			self.host.as_secs_f64() * 1e6,
 			self.bound,
@@ -54,6 +58,7 @@ impl std::fmt::Display for FrameLine {
 			self.moves,
 			self.boundary_bytes / 1024,
 			self.considered,
+			self.not_copied as f64 / (1 << 20) as f64,
 			if self.watched { "scan" } else { "NONE" }
 		)
 	}
@@ -76,6 +81,8 @@ pub struct Host {
 	host_work: Duration,
 	/// Writes declared by callers while unwatched.
 	declared: Vec<(usize, usize)>,
+	/// Bytes this frame wrote into resources sampled in place. See [`Host::credit`].
+	not_copied: usize,
 	frame: u64,
 }
 
@@ -108,6 +115,7 @@ impl Host {
 			bound: 0,
 			host_work: Duration::ZERO,
 			declared: Vec::new(),
+			not_copied: 0,
 			frame: 0,
 		}
 	}
@@ -124,6 +132,26 @@ impl Host {
 		self.resident.register(addr, bytes, texels, locality);
 	}
 
+	/// Credit the frame for writes the card does not need anyone to copy.
+	///
+	/// This is the number the project exists to produce. A conventional layer takes what the CPU wrote and
+	/// moves it across the link — measured at **1.79 GB/s** on this machine with resizable BAR off — before
+	/// the card may read it. When the resource is sampled in place, those bytes cross nothing, and the frame
+	/// says so, because "the bar is a copy-deletion problem" is only a claim until the log carries the bytes.
+	///
+	/// Two cases are deliberately **not** counted:
+	///
+	/// - a resource in the VRAM cache: its write *does* cause a refresh copy across the link, and counting it
+	///   would turn the headline number into a fiction;
+	/// - a range residency has no entry for: nothing decided that resource should stay in the pool, so the
+	///   saving is an assumption rather than a decision. An understated number is reviewable; an overstated
+	///   one gets believed.
+	fn credit(&mut self, tier: Option<Tier>, len: usize) {
+		if matches!(tier, Some(Tier::PoolDirect)) {
+			self.not_copied += len;
+		}
+	}
+
 	/// The card is about to sample this.
 	///
 	/// The watch is consulted **here**, not at end of frame: if a cached copy is stale, the host has
@@ -133,6 +161,9 @@ impl Host {
 	pub fn bind(&mut self, addr: usize, len: usize) {
 		let start = Instant::now();
 		self.bound += 1;
+		// Read the placement *before* the scan updates residency: the question is whether the bytes this frame
+		// wrote had to be copied, and a decision the frame is only about to make has not been made yet.
+		let tier = self.resident.tier_of(addr);
 		self.resident.note_bound(addr, len);
 		if let Some(scan) = self.watch.as_ref() {
 			// take, not dirty: asking without re-arming leaves every written page unprotected and
@@ -140,8 +171,10 @@ impl Host {
 			// written once a second is written every frame, and talk it out of a copy it should make.
 			let dirty = scan.take(addr, len).unwrap_or_default();
 			if !dirty.is_empty() {
-				self.dirty_pages += dirty.iter().map(|d| d.len / HUGE).sum::<usize>();
-				self.dirty_bytes += dirty.iter().map(|d| d.len).sum::<usize>();
+				let written = dirty.iter().map(|d| d.len).sum::<usize>();
+				self.dirty_pages += written / HUGE;
+				self.dirty_bytes += written;
+				self.credit(tier, written);
 				self.resident.note_written(&dirty);
 			}
 		}
@@ -166,6 +199,8 @@ impl Host {
 			let last = (addr + len).next_multiple_of(HUGE);
 			self.dirty_pages += (last - first) / HUGE;
 			self.dirty_bytes += last - first;
+			let tier = self.resident.tier_of(addr);
+			self.credit(tier, last - first);
 			self.resident.note_written(&[watch::Dirty { addr: first, len: last - first }]);
 		}
 		let FrameReport { moves, copied_bytes, considered, .. } = self.resident.end_frame();
@@ -179,6 +214,7 @@ impl Host {
 			moves: moves.len(),
 			boundary_bytes: copied_bytes,
 			considered,
+			not_copied: std::mem::replace(&mut self.not_copied, 0),
 			watched: self.watch.is_some(),
 		};
 		self.frame += 1;
@@ -190,6 +226,58 @@ impl Host {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_write_into_a_resource_sampled_in_place_is_traffic_we_never_copied() {
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let base = host.pool().addr();
+		host.register(base, 4 * HUGE, 1 << 20, Locality::Scattered);
+		// The tier at registration is `PoolDirect`: the card reads these bytes where they are.
+		assert_eq!(host.resident.tier_of(base), Some(Tier::PoolDirect));
+		host.credit(host.resident.tier_of(base), 2 * HUGE);
+		let line = host.end_frame();
+		assert_eq!(line.not_copied, 2 * HUGE, "the reference line would have put these 2 MiB over the link");
+		assert_eq!(
+			host.end_frame().not_copied,
+			0,
+			"and the number belongs to one frame, not to the run"
+		);
+	}
+
+	#[test]
+	fn a_write_we_would_have_to_copy_anyway_is_not_claimed_as_saved() {
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		// A VRAM-cached resource is refreshed across the link when the CPU writes it. Counting that as saved
+		// would be the exact kind of optimism that makes a headline number worthless.
+		host.credit(Some(Tier::VramCache), 4 * HUGE);
+		// A range residency has no entry for: nothing decided it stays in the pool, so there is no decision
+		// to report a saving against.
+		host.credit(None, 4 * HUGE);
+		assert_eq!(host.end_frame().not_copied, 0, "understating is reviewable, overstating gets believed");
+	}
+
+	#[test]
+	fn a_declared_write_counts_only_when_the_scan_cannot_see_it() {
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let base = host.pool().addr();
+		host.register(base, 4 * HUGE, 1 << 20, Locality::Scattered);
+		host.note_cpu_write(base, 2 * HUGE);
+		let line = host.end_frame();
+		if host.watched() {
+			assert_eq!(line.not_copied, 0, "the scan is the authority while it runs; a declared write must not double-count");
+		} else {
+			assert_eq!(line.not_copied, 2 * HUGE, "with no scan, a declared write into an in-place resource is still traffic we did not copy");
+		}
+	}
+
+	#[test]
+	fn the_line_carries_the_number_it_was_built_for() {
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		host.credit(Some(Tier::PoolDirect), 3 * HUGE);
+		let text = host.end_frame().to_string();
+		assert!(text.contains("not copied"), "the frame line must say what it deleted: {text}");
+		assert!(text.contains("6.0 MB"), "with the bytes in it — 3 huge pages of 2 MiB — not just the words: {text}");
+	}
 
 	#[test]
 	fn the_line_counts_what_the_frame_did() {
