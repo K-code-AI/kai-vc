@@ -434,7 +434,60 @@ Two things the table makes sharp rather than debatable:
 - **Promotion only pays when writes are rare, exactly as the cost model insists.** At 25% promoted,
   a refresh every 30 frames costs 1.34 ms a frame; the same promotion with those resources rewritten
   *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
-  agree from opposite directions: the danger is not copying, it is copying something that changed.
+  agree from opposite directions: the danger is not copying, it is copying something that changed.### What an import costs, measured, which settles the shape of the pool
+
+`spike/import-scale.c` hands the driver host memory of increasing size and records whether the bind worked,
+what the card's own used-memory counter moved by, and how long it took. Run 2026-12-01, driver 620.73.04,
+**agent awake, so these are upper bounds and they are noisy** — the 4 GiB row came out at 186 ms on one run
+and 534 ms on another, a factor of nearly three, which is what contention does to a number like this.
+
+| imported | import time | card used | per MiB |
+|---|---|---|---|
+| 16 MiB | 0.3 ms | 0 MiB | 21 µs |
+| 64 MiB | 9.6 ms | 1 MiB | 149 µs |
+| 256 MiB | 18.1 ms | 1 MiB | 71 µs |
+| 1 GiB | 69.6 ms | 4 MiB | 68 µs |
+| 2 GiB | 142.7 ms | 8 MiB | 70 µs |
+| 4 GiB | 186–534 ms | 16 MiB | 45–130 µs |
+| **8 GiB** | **1000 ms** | **33 MiB** | 122 µs |
+
+**Two things it settles.**
+
+**The pool can be one import.** The title's memory is 7,776 MiB, and 8 GiB imports fine on this driver in a
+single `vkAllocateMemory` with a host pointer. Nothing about the mechanism forces the pool into pieces, so
+the split-and-rejoin machinery stays unwritten.
+
+**An import does not mirror anything into VRAM, at any size.** The card's counter rises by about **0.4 % of
+what is imported** — 33 MiB for 8 GiB — which is page-table bookkeeping, not a copy, and is the same
+non-mirroring that 16 MiB and 64 MiB showed earlier as a flat 45 MiB. A pool-wide import costs roughly
+30 MiB of a 12,227 MiB card.
+
+**The number to hold on to is ~0.1 ms per MiB** — order 10 GB/s of driver work to map host pages, with a
+2–3× spread under load. It matters because of the risk above: this title refreshes one 174 MiB view about
+20 times a frame, and **a 174 MiB re-import is 12–26 ms**, so twenty of them is a frame budget spent
+entirely inside the driver. The trade the other project made — 1 GB re-imported, card idle a second — is
+exactly this rate, and it is now measured here rather than assumed.
+
+**Why we still do not pay it.** The re-import is only needed if the thing the import points at stops being
+what it described, and neither of this title's two operations does that to our pool:
+
+- A **protection change** alters the permissions on *our* mapping. The driver pinned the pages at bind time;
+  the GPU reads pages, not permissions. Nothing about the range the import covers changes.
+- A **free** inside the pool returns memory to our allocator, not to the operating system. The mapping stays,
+  the pages stay, the import still describes them.
+
+So the 20 refreshes cost us nothing by design — and note the order of the argument, which is the right way
+round: the design choice stands because a cost was measured and found not to apply, not because it was
+convenient to assume so.
+
+**One assumption in that argument is untested, and it is the one to test next**: that a host `mprotect` after
+a bind leaves the imported image readable at the same values. It follows from pages being pinned at bind,
+but follows is not measured, and if it is wrong the write-watch and the pool are in each other's way rather
+than cooperating. The test is small — import in place, sample it, `mprotect` the range read-only or remove
+access entirely, sample again, and compare: identical values mean the GPU never consults host permissions,
+and the pool and the fault path can be built independently.
+
+
 ### What importing someone else's memory does to them, and why we can answer it
 
 An import is not a passive view. Two consequences of it are recorded in the audit of the working layer, and
