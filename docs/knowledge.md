@@ -152,6 +152,49 @@ Two related facts from the same reading, both of which constrain work that has n
   title uses, a size that is too small is silent corruption, and a refusal is the only safe answer.
   `crates/xg` answers the *mode* question; the size question needs the layout table.
 
+### Audited against the implementation that runs this title: two agreements, one divergence
+
+Every slot we answer was compared with what the working layer answers. Not to copy it — to know, before a
+launch, where we differ and what that will show up as.
+
+**Descriptor increments: identical.** `[32, 16, 128, 128]` by heap type, 0 for an unknown kind. Worth
+stating because PC D3D12 says `32, 64, 32, 32` — the second *smaller*, the last two *four times larger* —
+so a title, or a layer, that sized a heap with PC's numbers would write past the end of one laid out with
+ours, and the corruption would surface as a resource reading back wrong rather than as a call that failed.
+
+**Page pools: identical, and it confirms an inference.** The reference validates exactly what we validate —
+a null out pointer, `pages == 0`, an address that is not a multiple of 64 KiB — returns `E_INVALIDARG` in
+those cases, hands back a 1-based handle, records the pool and returns `S_OK`. Our `PAGE = 65_536` was
+derived from the alignment requirement a registration had to satisfy, with no source saying so; here it is
+spelled `KIB_64` in an implementation that has run the title. Two derivations agreeing on a page size is
+worth more than one derivation, and it is the kind of thing that only looks obvious afterwards.
+
+**`CheckFeatureSupport`: the divergence, and it is deliberate.** The reference answers five queries —
+options, architecture (16 bytes: a node index in, then *not tile-based, cache-coherent, unified*), feature
+levels, format support and multisample — each with its size checked. **We refuse all of them with
+`DXGI_UNSUPPORTED`**, because answering a struct we have not read ourselves is worse than declining it.
+
+What that could cost is worth naming rather than discovering later:
+
+- **Architecture** is the query that tells a title the device is unified and cache-coherent — the exact
+  property the whole pool rests on. Declining it does not make the title do anything *different* in our
+  layer, but it may make the title take a conservative path in its own code: more staging, explicit
+  transitions, a fallback resource model.
+- **Feature levels** and **format support** can gate startup. A title that cannot settle on a level, or
+  concludes no format it wants is supported, may fail to initialise at all.
+- The reference's format-support answer is itself a shortcut ("every use of every format"), which is the
+  pragmatic choice when the host driver will say no to little. If the first launch shows the title asking,
+  that shortcut is a reasonable thing to port — and it is porting a *decision*, not a struct layout.
+
+The refusal now prints **once per distinct feature** instead of once per call. A title that probes format
+support per texture would otherwise bury the log the refusal exists to write, and I/O in that path costs
+frames on a layer whose whole problem is per-frame overhead. Whether a query was already seen is returned,
+so the deduplication has a test rather than a comment.
+
+The first ordinary launch answers the rest by itself: the log lists which feature queries the title makes,
+with the size it passed, once each — which is exactly the shortlist of what must be implemented, in the
+order the title actually cares.
+
 
 ### Two build directions, and the command that means each
 

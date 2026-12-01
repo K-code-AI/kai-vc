@@ -246,10 +246,29 @@ pub unsafe extern "system" fn check_feature_support(
     size: u32,
 ) -> HResult {
     let _ = params;
-    println!(
-        "device: CheckFeatureSupport({feature:#x}) for {size} bytes refused — answering yes without knowing the struct would be worse"
-    );
+    note_feature_query(feature, size);
     com::DXGI_UNSUPPORTED
+}
+
+/// Refusals are recorded once per distinct feature, and told to be told once.
+///
+/// A title may ask this per texture — a format-support probe on every `CreateResource` is a normal
+/// thing for an engine to do — and the answer never changes, so an unconditional print here is I/O in a
+/// hot path that buries the very log this refusal exists to produce. Whether a query was already seen
+/// is returned rather than hidden, so the deduplication is something a test can hold on to.
+fn note_feature_query(feature: u32, size: u32) -> bool {
+    static ASKED: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut seen = asked.lock().unwrap_or_else(|p| p.into_inner());
+    if seen.contains(&feature) {
+        return false;
+    }
+    seen.push(feature);
+    println!(
+        "device: CheckFeatureSupport({feature:#x}) for {size} bytes refused — answering yes without \
+         knowing the struct would be worse"
+    );
+    true
 }
 
 /// Slot 15. One descriptor handle, how wide it is, by heap type.
@@ -654,6 +673,15 @@ mod tests {
         );
         assert_eq!(handle, page_pools().len(), "a freed handle is reused");
         assert_eq!(unregister_page_pool(std::ptr::null(), handle), com::S_OK);
+    }
+
+    #[test]
+    fn a_refused_feature_query_is_said_once_and_a_repeat_is_silent() {
+        // The answer is constant, so repeating it is only I/O: a title that probes per texture would
+        // drown the log that the refusal was written to produce.
+        assert!(note_feature_query(0x4A, 16), "the first time a feature is asked is news");
+        assert!(!note_feature_query(0x4A, 16), "the second time is not");
+        assert!(note_feature_query(0x4B, 16), "a different feature is its own news");
     }
 
     #[test]
