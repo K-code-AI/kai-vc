@@ -72,9 +72,34 @@ address we picked is a native-only capability here. It is not needed by the pool
 by us, in our own address space, and the card is told where it lies), but it belongs on the native
 side of the placement ledger next to `AT_SECURE`.
 
-**What this does not prove**: that winevulkan marshals `VkImportMemoryHostAddressInfoEXT` and its
-host-allocation handle type through to the driver. An extension being advertised is not a struct being
-copied. That is the pixel-correctness spike's job, under whichever placement we choose.
+**And the remaining doubt is answered.** `spike/host-import.c` writes a pattern into ordinary process
+memory, imports it as the storage of a `SAMPLED` image, has the card copy the image into a buffer and
+compares the bytes. Run through wine 11.0 on 2026-12-01:
+
+```text
+ok    a SAMPLED image with a host handle was created
+ok    image wants 16384 bytes, alignment 32, type mask 0x1f
+ok    **vkAllocateMemory accepted a host address** — the struct survived the translation
+ok    the card ran the copy
+ok    **every byte matches: the card read the pages we wrote, not a copy of them**
+```
+
+So the translation layer marshals the import struct and the card reads host pages. Three details from
+the same run, each of which changes the plan:
+
+- **`minImportedHostPointerAlignment` is 4 KiB here**, not the 64 KiB the extension's usual vendors ask
+  for. Any page-aligned allocation is importable.
+- **A 64×64 RGBA linear image wants exactly 16,384 bytes** — width × height × 4, no padding. That is the
+  same row-pitch-exact result measured natively, and it is why the pool can hold textures at the sizes
+  the title computes for them.
+- `vkGetPhysicalDeviceExternalImageFormatProperties` is **not reachable** under winevulkan (it returns
+  `VK_ERROR_FEATURE_NOT_PRESENT` when skipped). A design that consulted that query before importing
+  would conclude the import is unavailable. Do not gate on it; try the import.
+
+**What is still not proven**: sampling *in a shader* — filtering, addressing and format interpretation
+on an imported image. The proof above goes through a copy, which exercises the import and the GPU's read
+of our pages but not the texture unit. That is the next thing to pin, and it needs a rendered frame, so
+it belongs with the first frame rather than with this spike.
 
 And a warning about the method that came before this one: `strings` on `winevulkan.dll` yields 253
 `VK_*` names, among them `VK_QCOM_render_pass_shader_resolve` and `VK_NV_optical_flow`, which Wine
