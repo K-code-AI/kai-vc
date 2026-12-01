@@ -426,6 +426,46 @@ Three facts from that table worth more than the slot numbers:
   are read as 64 KiB. If the first launch shows pools whose implied sizes are nonsense, that is the one
   number to change.
 
+## A COM interface is a list of numbers, and there is a tool here to read it
+
+Every object this layer hands the title is a pointer to a pointer into a table of addresses, and the title
+calls by **index**. Nothing in a vtable is self-describing: getting an order wrong does not produce a
+mismatched-argument error, it produces a call to the wrong function or, if the table is *short*, a call to
+whatever pointer follows it in `.rodata`. That last case is the nasty one — a crash with no name, in code that
+has nothing to do with the object that built the table.
+
+Two rules follow, and both are compile-time or test-time rather than a comment:
+
+- `#[repr(C)]` on the struct, plus `assert!(offset_of!(Object, header) == 0)`. Without `repr(C)` Rust may put
+  the header anywhere, and the title reads the vtable pointer out of offset 0. The symptom, observed:
+  `add_ref` bumps one word, `refs()` reads another, the count reaches zero when it must not, and the test
+  suite dies with `free(): invalid pointer` in an unrelated-looking test.
+- A test that asserts the table's **length** and the function at every index we intend to serve. The length is
+  part of the interface, not an implementation detail.
+
+**The authoritative order is on this machine.** `/usr/lib/mingw64-toolchain/x86_64-w64-mingw32/include/d3d12.h`
+and its siblings carry the `IFooVtbl` blocks — plain C function-pointer declarations, so the slot order falls
+out of reading them in order (the pattern is `*(Name)(`). The names in `d3d12.idl` match. Do not reconstruct an
+interface from memory or from a blog.
+
+**`ID3D12Fence` has two layouts in the wild and the difference is not cosmetic.** The older one is nine slots
+ending at `GetCompletedValue`, `SetEventOnCompletion`. The current header's is eleven:
+
+```
+7: GetDevice   8: GetCompletedValue   9: SetEventOnCompletion   10: Signal
+```
+
+`ID3D12Object` slot 5 is named `SetPrivateDataInterface` there — it *stores* an interface; older text calls the
+same slot `GetPrivateDataInterface`. The same nine-versus-eleven shift affects anything that inherits
+`ID3D12DeviceChild`, which adds `GetDevice` at 7.
+
+This title sees the eleven-slot form. The evidence is not the header alone, because the console's identifiers
+are its own (`IID_ID3D12Fence` is `0a753dcf-c4d8-4b91-adf6-be5a60d95a76`, not the PC one): the reference layer
+that runs the title builds a stand-in fence as `Methods<11>` with `Signal` at index 10, and its client-side
+offsets agree — `ADD_REF = 0x08` bytes, `RELEASE = 0x10`, `SIGNAL = 0x50`. Header and running implementation
+agreeing is the standard to hit before shipping an object; a first attempt at our own fence used the nine-slot
+layout, and would have had the title index past the end on its first `SetEventOnCompletion`.
+
 ## What a Series S tells a title, and why the number is a visual one
 
 `XMemGetWorkingSetStatistics` is not diagnostics. A title budgets streaming, mip levels and

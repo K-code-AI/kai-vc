@@ -60,6 +60,10 @@ pub struct Fence {
     /// the reason belongs in a log.
     flags: u32,
     waiters: Mutex<Vec<Waiter>>,
+    /// The device that created this fence, for slot 7. The title asks a fence for its device when it wants
+    /// to allocate something in the same place the fence's queue runs, which is ordinary enough that
+    /// refusing it would be a mystery to solve at launch instead of now.
+    device: *const Header,
 }
 
 const _: () = assert!(std::mem::offset_of!(Fence, header) == 0,
@@ -161,10 +165,20 @@ fn answers(iid: &Iid) -> bool {
     *iid == com::IID_UNKNOWN || *iid == IID_OBJECT || *iid == IID_PAGEABLE || *iid == IID_FENCE
 }
 
-/// Slots 0 to 8 of `ID3D12Fence`. Object methods 3 to 6 are shared with the device: they take a header and
-/// do the same thing for any object. Slot 7's `_this` is a `Fence`, not a header, which is why this table
-/// exists rather than a reuse of the device's.
-pub static TABLE: Table<9> = Table([
+/// All eleven slots of `ID3D12Fence`, in the order two independent sources agree on.
+///
+/// This order was **measured, not remembered**, and the first attempt at this table had it wrong. The
+/// evidence: the Windows header's `ID3D12FenceVtbl` lists `GetDevice, GetCompletedValue,
+/// SetEventOnCompletion, Signal` at 7 to 10; and the reference layer that runs this title builds a stand-in
+/// fence as an eleven-entry table with `Signal` at index 10 (`ADD_REF = 0x08` bytes, `SIGNAL = 0x50` bytes —
+/// the same arithmetic). The older nine-slot layout, without `GetDevice`, is what the first version of this
+/// file assumed, and it is not what the title calls: a title reaching for `SetEventOnCompletion` at slot 9
+/// would have walked off the end of a nine-entry table and called whatever pointer sat after it in `.rodata`.
+///
+/// Object methods 3 to 6 are shared with the device — same signature, same behaviour for any object. Note
+/// the header's name for slot 5 is `SetPrivateDataInterface`; it *stores* an interface, and our device's
+/// function has that shape whatever it is called.
+pub static TABLE: Table<11> = Table([
     query_interface as *const (),
     com::add_ref as *const (),
     com::release_boxed::<Fence> as *const (),
@@ -172,8 +186,10 @@ pub static TABLE: Table<9> = Table([
     set_private_data as *const (),
     get_private_data_interface as *const (),
     set_name as *const (),
-    set_event_on_completion as *const (),
+    get_device as *const (),
     completed_value as *const (),
+    set_event_on_completion as *const (),
+    signal as *const (),
 ]);
 
 /// Slot 0.
@@ -207,7 +223,43 @@ pub unsafe extern "system" fn query_interface(
     com::S_OK
 }
 
-/// Slot 7, `SetEventOnCompletion`.
+/// Slot 7, `GetDevice`. Delegates to the device's own `QueryInterface`, which is the only place that knows
+/// which identifiers this layer answers; the reference it hands back is the one that created the fence.
+///
+/// # Safety
+///
+/// `this` must be a [`Fence`] this layer created; `out` must be a live pointer or null.
+pub unsafe extern "system" fn get_device(
+    this: *const Header,
+    iid: *const Iid,
+    out: *mut *const Header,
+) -> HResult {
+    // SAFETY: the caller's contract.
+    let device = unsafe { &*(this as *const Fence) }.device;
+    if device.is_null() {
+        // Only reachable if the device created a fence without being one — which is what a test does.
+        return com::E_POINTER;
+    }
+    // `query_interface` takes the reference on success, so there is nothing to add here.
+    unsafe { crate::query_interface(device, iid, out) }
+}
+
+/// Slot 10, `Signal` — a fence value the title sets from the CPU.
+///
+/// This is the half that makes a fence more than a counter: a title may complete its own fence to release a
+/// wait, and until the submission path exists it is the *only* thing that advances one. A fence with no
+/// author is a hang, so this slot is not decoration.
+///
+/// # Safety
+///
+/// `this` must be a [`Fence`] this layer created.
+pub unsafe extern "system" fn signal(this: *const Header, value: u64) -> HResult {
+    // SAFETY: the caller's contract.
+    unsafe { &*(this as *const Fence) }.signal(value);
+    com::S_OK
+}
+
+/// Slot 9, `SetEventOnCompletion`.
 ///
 /// A null event is legal and means "no notification" — the title is only asking the layer to remember the
 /// value, which is what a spin-wait loop looks like from the outside.
@@ -281,6 +333,7 @@ pub unsafe extern "system" fn create_fence(
         completed: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        device: _this,
     });
     let obj = Box::into_raw(fence);
     // SAFETY: the header belongs to the object we just made.
@@ -293,10 +346,16 @@ pub unsafe extern "system" fn create_fence(
 mod tests {
     use super::*;
 
+    /// A device header that outlives every fence a test builds. It is never freed, which is what
+    /// `permanent` means; leaking one per test is the honest cost of testing an object that holds it.
+    fn device() -> *const Header {
+        Box::leak(Box::new(Header::permanent(&crate::FUNCTIONS)))
+    }
+
     /// Create one and hand back a borrowed reference to it, exactly as the title sees it.
     fn make(initial: u64, flags: u32) -> FenceRef {
         let mut out: *mut c_void = core::ptr::null_mut();
-        let hr = unsafe { create_fence(core::ptr::null(), initial, flags, &IID_FENCE, &mut out) };
+        let hr = unsafe { create_fence(device(), initial, flags, &IID_FENCE, &mut out) };
         assert_eq!(hr, com::S_OK, "creating a fence was refused");
         assert!(!out.is_null());
         FenceRef(out as *mut Fence)
@@ -409,12 +468,48 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_the_interface_it_claims_to_be() {
-        assert_eq!(TABLE.0.len(), 9);
+    fn the_table_is_the_eleven_slot_interface_it_claims_to_be() {
+        // The length and the order are the interface. A nine-entry table is not "almost right": the title
+        // indexes by number, so slot 9 reads whatever pointer follows the table in memory.
+        assert_eq!(TABLE.0.len(), 11);
         assert!(std::ptr::eq(TABLE.slot(0), query_interface as *const ()));
         assert!(std::ptr::eq(TABLE.slot(2), com::release_boxed::<Fence> as *const ()),
             "slot 2 must free a boxed fence, or every fence leaks");
-        assert!(std::ptr::eq(TABLE.slot(7), set_event_on_completion as *const ()));
+        assert!(std::ptr::eq(TABLE.slot(7), get_device as *const ()));
         assert!(std::ptr::eq(TABLE.slot(8), completed_value as *const ()));
+        assert!(std::ptr::eq(TABLE.slot(9), set_event_on_completion as *const ()));
+        assert!(std::ptr::eq(TABLE.slot(10), signal as *const ()));
+    }
+
+    #[test]
+    fn the_title_can_complete_a_fence_from_the_cpu() {
+        // Until the submission path exists this is the only thing that advances a fence, and a fence nobody
+        // advances is a title that waits forever.
+        let f = make(0, 0);
+        assert_eq!(
+            unsafe { set_event_on_completion(f.header(), 3, std::ptr::dangling_mut::<c_void>()) },
+            com::S_OK
+        );
+        assert_eq!(f.fence().waiting(), 1);
+        assert_eq!(unsafe { signal(f.header(), 3) }, com::S_OK);
+        assert_eq!(unsafe { completed_value(f.header()) }, 3);
+        assert_eq!(f.fence().waiting(), 0, "the wait the signal passed has been discharged");
+    }
+
+    #[test]
+    fn a_fence_names_the_device_that_made_it() {
+        let f = make(0, 0);
+        let mut got: *const Header = core::ptr::null();
+        assert_eq!(
+            unsafe { get_device(f.header(), &com::IID_UNKNOWN, &mut got) },
+            com::S_OK,
+            "a fence asked for its device must produce one"
+        );
+        assert!(!got.is_null());
+        // The reference `query_interface` took is given back, so the only one left at the end is create's.
+        unsafe { com::add_ref(got) };
+        let mut stranger: *const Header = core::ptr::null();
+        let unknown = com::guid(0x7777_7777, 0, 0, [0; 8]);
+        assert_eq!(unsafe { get_device(f.header(), &unknown, &mut stranger) }, com::E_NOINTERFACE);
     }
 }
