@@ -23,6 +23,8 @@ PKGS=()
 for c in "${DLL_CRATES[@]}"; do PKGS+=(-p "$c"); done
 
 fail=0
+# What the cross-build actually did, so the closing line cannot claim more than the run.
+cross="not run"
 
 echo "== tests (Linux; the Windows-only crates compile as plain libraries here and their tests run)"
 test_out="$(cargo test --offline --workspace 2>&1)"
@@ -66,13 +68,20 @@ else
       fail=1
     else
       echo "   clean, ${#DLL_CRATES[@]} crates with no warnings"
+      cross="clean"
     fi
   fi
 fi
 
 echo
 if [[ $fail -eq 0 ]]; then
-  echo "all three hold: $suites suites / $tests tests, clippy clean, cross-build clean"
+  if [[ "$cross" != "clean" ]]; then
+    # A summary that says "all three hold" after skipping one of the three is the same class of error as a
+    # commit message quoting a test count nobody ran: the line is read later, on its own, and believed.
+    echo "the two that ran hold: $suites suites / $tests tests, clippy clean; cross-build $cross"
+  else
+    echo "all three hold: $suites suites / $tests tests, clippy clean, cross-build clean"
+  fi
 else
   echo "something above is not true — fix it before committing"
 fi
