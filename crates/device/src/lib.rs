@@ -539,7 +539,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[2] = com::release as *const ();
     f[3] = get_private_data as *const ();
     f[4] = set_private_data as *const ();
-    f[5] = get_private_data_interface as *const ();
+    f[5] = set_private_data_interface as *const ();
     f[6] = set_name as *const ();
     f[7] = node_count as *const ();
     f[13] = check_feature_support as *const ();
@@ -599,22 +599,33 @@ pub unsafe extern "system" fn set_private_data(
     com::S_OK
 }
 
-/// Slot 5. No interfaces are kept, so none can be handed out.
+/// Slot 5: `SetPrivateDataInterface`, which **tags** an object with an interface pointer.
+///
+/// There is no `GetPrivateDataInterface` anywhere in `d3d12.h` — that name is D3D11 and DXGI — and the
+/// difference is not a naming quarrel. Here the third argument is the interface pointer **by value**, the
+/// thing being tagged, not an out-pointer to receive one. This function used to be written against the
+/// DXGI shape and wrote a null through it, which put a null into the first word of whatever object the
+/// title was tagging: its vtable pointer. Every object in this layer shares this slot, so the damage was
+/// not confined to the object the title was holding.
+///
+/// We keep no private-data store, so the tag is accepted and dropped, exactly as slot 4 says of bytes: a
+/// later `GetPrivateData` answers `NOT_FOUND`, which the API permits.
 ///
 /// # Safety
 ///
-/// `iid` must be null or 16 readable bytes; `object` must be room for one pointer or null.
-pub unsafe extern "system" fn get_private_data_interface(
+/// `name` must be null or 16 readable bytes. `object` is the caller's interface pointer: this function
+/// neither reads through it nor keeps it, so a live `IUnknown` or null is all it has to be.
+pub unsafe extern "system" fn set_private_data_interface(
     _this: *const Header,
-    iid: *const Iid,
-    object: *mut *const core::ffi::c_void,
+    name: *const Iid,
+    object: *const core::ffi::c_void,
 ) -> HResult {
-    let _ = iid;
-    if !object.is_null() {
-        // SAFETY: checked non-null; a refusal leaves nothing plausible behind.
-        unsafe { *object = std::ptr::null_mut() };
+    let _ = (name, object);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        println!("device: an interface tag accepted and not retained; a later lookup says NOT_FOUND");
     }
-    com::DXGI_NOT_FOUND
+    com::S_OK
 }
 
 /// The device itself. One per process, permanent: releasing it must not free a `static`, and a title

@@ -32,7 +32,7 @@
 //! by-value form below is the one that cannot disagree with the caller. Writing it as an out-parameter would
 //! have been a silent mismatch: the title would read uninitialised `RAX` as a pointer.
 
-use crate::{descriptor_increment, get_private_data, get_private_data_interface, set_name, set_private_data};
+use crate::{descriptor_increment, get_private_data, set_private_data_interface, set_name, set_private_data};
 use kaicom::{self as com, Boxed, Header, HResult, Iid, Table};
 use std::ffi::c_void;
 
@@ -150,7 +150,10 @@ impl Heap {
 }
 
 fn answers(iid: &Iid) -> bool {
-    *iid == com::IID_UNKNOWN || *iid == crate::fence::IID_OBJECT || *iid == crate::fence::IID_PAGEABLE
+    *iid == com::IID_UNKNOWN
+        || *iid == crate::fence::IID_OBJECT
+        || *iid == crate::fence::IID_PAGEABLE
+        || *iid == crate::fence::IID_DEVICE_CHILD
         || *iid == IID_HEAP
 }
 
@@ -162,7 +165,7 @@ pub static TABLE: Table<11> = Table([
     com::release_boxed::<Heap> as *const (),
     get_private_data as *const (),
     set_private_data as *const (),
-    get_private_data_interface as *const (),
+    set_private_data_interface as *const (),
     set_name as *const (),
     get_device as *const (),
     get_desc as *const (),

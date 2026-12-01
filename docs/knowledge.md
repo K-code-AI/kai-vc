@@ -455,9 +455,20 @@ ending at `GetCompletedValue`, `SetEventOnCompletion`. The current header's is e
 7: GetDevice   8: GetCompletedValue   9: SetEventOnCompletion   10: Signal
 ```
 
-`ID3D12Object` slot 5 is named `SetPrivateDataInterface` there — it *stores* an interface; older text calls the
-same slot `GetPrivateDataInterface`. The same nine-versus-eleven shift affects anything that inherits
-`ID3D12DeviceChild`, which adds `GetDevice` at 7.
+**A different name for a slot is a different signature, and that is a memory-corruption class of difference.**
+`ID3D12Object` slot 5 is `SetPrivateDataInterface(this, REFGUID, const IUnknown *)`: the third argument is the
+interface being *tagged*, passed by value. `d3d12.h` contains no `GetPrivateDataInterface` at all — that name is
+D3D11 and DXGI, where the slot takes an out-pointer. Our own object code was written against the DXGI shape, so
+it wrote a null through what was actually the caller's object pointer, landing a null in the first word of
+whatever object the title was tagging: its vtable pointer. Every object sharing slot 5 inherited the bug, and no
+test noticed, because nothing had ever passed a pointer whose contents mattered afterwards. The rule that came out
+of it: when porting a slot, read the argument *directions* from the header, not just the slot count — and write a
+test that puts a value in the memory the callee must not touch.
+
+The same nine-versus-eleven shift affects anything that inherits `ID3D12DeviceChild`
+(`905db94b-a00c-4140-9df5-2b64ca9ea357`), which adds `GetDevice` at 7 and is the third identifier — with
+`ID3D12Object` and `ID3D12Pageable` — that every device child answers; the reference answers it on all of them,
+so a child that refuses it is answering a question the title has no reason to expect.
 
 This title sees the eleven-slot form. The evidence is not the header alone, because the console's identifiers
 are its own (`IID_ID3D12Fence` is `0a753dcf-c4d8-4b91-adf6-be5a60d95a76`, not the PC one): the reference layer

@@ -27,7 +27,7 @@
 //! `ExecuteCommandLists`, 14 `Signal`, 15 `Wait`, 16 `GetTimestampFrequency`, 17 `GetClockCalibration` and 18
 //! `GetDesc`.
 
-use crate::{get_private_data, get_private_data_interface, set_name, set_private_data};
+use crate::{get_private_data, set_private_data_interface, set_name, set_private_data};
 use kaicom::{self as com, Boxed, Header, HResult, Iid, Table};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,7 +117,10 @@ impl Queue {
 }
 
 fn answers(iid: &Iid) -> bool {
-    *iid == com::IID_UNKNOWN || *iid == crate::fence::IID_OBJECT || *iid == crate::fence::IID_PAGEABLE
+    *iid == com::IID_UNKNOWN
+        || *iid == crate::fence::IID_OBJECT
+        || *iid == crate::fence::IID_PAGEABLE
+        || *iid == crate::fence::IID_DEVICE_CHILD
         || *iid == IID_QUEUE
 }
 
@@ -128,7 +131,7 @@ pub static TABLE: Table<19> = Table([
     com::release_boxed::<Queue> as *const (),
     get_private_data as *const (),
     set_private_data as *const (),
-    get_private_data_interface as *const (),
+    set_private_data_interface as *const (),
     set_name as *const (),
     get_device as *const (),
     update_tile_mappings as *const (),

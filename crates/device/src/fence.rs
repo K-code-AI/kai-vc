@@ -21,7 +21,7 @@
 //! console's fence, `0a753dcf-c4d8-4b91-adf6-be5a60d95a76`. It is **not** the PC D3D12 fence identifier, and
 //! answering only the PC one would refuse the title's first `QueryInterface` on every fence it creates.
 
-use crate::{get_private_data, get_private_data_interface, set_name, set_private_data};
+use crate::{get_private_data, set_name, set_private_data, set_private_data_interface};
 use kaicom::{self as com, Boxed, Header, HResult, Iid, Table};
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -33,6 +33,12 @@ pub const IID_FENCE: Iid =
 /// `IID_ID3D12Object`, which every D3D12 interface inherits.
 pub const IID_OBJECT: Iid =
     com::guid(0xc4fe_c28f, 0x7966, 0x4e95, [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8]);
+/// `IID_ID3D12DeviceChild`, the third identifier every object the device hands out answers for: it is the
+/// one that asks which device made this. `d3d12.h` names it at `905db94b-a00c-4140-9df5-2b64ca9ea357`, and
+/// the reference layer answers it on every child it creates — a title that asks and is told
+/// `E_NOINTERFACE` has no reason to expect that from a D3D12 object.
+pub const IID_DEVICE_CHILD: Iid =
+    com::guid(0x905d_b94b, 0xa00c, 0x4140, [0x9d, 0xf5, 0x2b, 0x64, 0xca, 0x9e, 0xa3, 0x57]);
 /// `IID_ID3D12Pageable`, which a fence also is: it can be made resident and evicted.
 pub const IID_PAGEABLE: Iid =
     com::guid(0x63ee_58fb, 0x1268, 0x4835, [0x86, 0xda, 0xf0, 0x08, 0xce, 0x62, 0xf0, 0xd6]);
@@ -162,7 +168,11 @@ fn fire(event: *mut c_void) {
 /// `QueryInterface` for a fence. Kept separate from the device's, because the set of interfaces a fence
 /// answers is not the device's set.
 fn answers(iid: &Iid) -> bool {
-    *iid == com::IID_UNKNOWN || *iid == IID_OBJECT || *iid == IID_PAGEABLE || *iid == IID_FENCE
+    *iid == com::IID_UNKNOWN
+        || *iid == IID_OBJECT
+        || *iid == IID_PAGEABLE
+        || *iid == IID_DEVICE_CHILD
+        || *iid == IID_FENCE
 }
 
 /// All eleven slots of `ID3D12Fence`, in the order two independent sources agree on.
@@ -184,7 +194,7 @@ pub static TABLE: Table<11> = Table([
     com::release_boxed::<Fence> as *const (),
     get_private_data as *const (),
     set_private_data as *const (),
-    get_private_data_interface as *const (),
+    set_private_data_interface as *const (),
     set_name as *const (),
     get_device as *const (),
     completed_value as *const (),
@@ -511,5 +521,48 @@ mod tests {
         let mut stranger: *const Header = core::ptr::null();
         let unknown = com::guid(0x7777_7777, 0, 0, [0; 8]);
         assert_eq!(unsafe { get_device(f.header(), &unknown, &mut stranger) }, com::E_NOINTERFACE);
+    }
+
+    /// Slot 5 takes the tagged interface **by value**. Reading it as an out-pointer — which is what the
+    /// DXGI-shaped version of this function did — wrote a null into the first word of the caller's object,
+    /// its vtable pointer. This test is that word.
+    #[test]
+    fn the_tag_slot_does_not_write_through_the_pointer_it_is_given() {
+        let mut victim: usize = 0xdead_beef_c0ff_ee00;
+        let hr = unsafe {
+            set_private_data_interface(
+                core::ptr::null(),
+                &IID_OBJECT,
+                &raw mut victim as *const core::ffi::c_void,
+            )
+        };
+        assert_eq!(hr, com::S_OK, "a tag we cannot keep is still accepted, not refused");
+        assert_eq!(
+            victim,
+            0xdead_beef_c0ff_ee00,
+            "slot 5 wrote through an interface pointer it was only shown"
+        );
+        // And the device's own table points at this function, not the old one.
+        let table = crate::FUNCTIONS.0;
+        assert_eq!(
+            table[5],
+            set_private_data_interface as *const (),
+            "slot 5 of the device table is not the corrected function"
+        );
+    }
+
+    /// Every object the device hands out is also an `ID3D12DeviceChild`; a title that asks and is refused
+    /// has nothing in the API to tell it that refusal was normal.
+    #[test]
+    fn every_child_answers_the_device_child_identifier() {
+        let mut out: *const Header = core::ptr::null();
+        let mut fence: *mut core::ffi::c_void = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { create_fence(core::ptr::null(), 0, 0, &IID_FENCE, &mut fence) },
+            com::S_OK
+        );
+        let f = fence.cast::<Header>();
+        assert_eq!(unsafe { query_interface(f, &IID_DEVICE_CHILD, &mut out) }, com::S_OK);
+        assert!(!out.is_null());
     }
 }
