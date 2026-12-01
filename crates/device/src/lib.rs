@@ -307,6 +307,23 @@ pub struct AllocationInfo {
     pub alignment: u64,
 }
 
+/// `D3D12_RESOURCE_ALLOCATION_INFO1`: where one resource goes inside a heap, as slot 108 reports it.
+///
+/// The order is the header's — `Offset`, `Alignment`, `SizeInBytes` — which is not the order size-first would
+/// suggest, so it is pinned the same way the descriptions are: a swapped pair here puts every resource at the
+/// wrong address inside the title's own heap.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocationInfo1 {
+    pub offset: u64,
+    pub alignment: u64,
+    pub size: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<AllocationInfo1>() == 24);
+const _: () = assert!(std::mem::offset_of!(AllocationInfo1, alignment) == 8);
+const _: () = assert!(std::mem::offset_of!(AllocationInfo1, size) == 16);
+
 /// The console's default resource alignment: the number in [`xg::DEFAULT_RESOURCE_ALIGNMENT`], which the pool
 /// is obliged to place on too. Named locally so the arithmetic below reads naturally; **defined once in
 /// `xg`** so slot 25's answer and the pool's granule cannot drift apart — see that constant for what happens
@@ -351,27 +368,78 @@ pub unsafe extern "system" fn allocation_info(
     } else {
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let info = place_all(list);
+    let info = place_batch(list, |_, _| {});
     // SAFETY: the caller passed room for the struct, since it is the caller's return slot.
     unsafe { out.write(info) };
     out
 }
 
-/// Place a batch of resources one after another, each on the alignment we answer with.
+/// Place a batch of resources one after another, each on the alignment we answer with, telling `each` where
+/// every one lands.
 ///
 /// A batch is not a sum of sizes: each resource starts on the default alignment, so a 12 800-byte texture
 /// followed by another costs 64 KiB plus 12 800, not 25 600. Getting that wrong makes the second resource
 /// overlap the first in the title's own arithmetic, which is a corrupted texture with no error anywhere.
-fn place_all(descs: &[xg::ResourceDesc]) -> AllocationInfo {
+///
+/// Slots 25 and 108 both run this function, so the two answers cannot disagree about how big a heap is: slot 108
+/// only reports the intermediate positions, which is what a caller making one heap for several resources needs
+/// in order to write into the right place.
+///
+/// A description with no computable footprint ends the batch with the documented impossible answer — `u64::MAX`
+/// and no alignment — and no further placements are reported, because the batch has been declared impossible and
+/// a position inside it would be a number with no meaning.
+fn place_batch(
+    descs: &[xg::ResourceDesc],
+    mut each: impl FnMut(usize, AllocationInfo1),
+) -> AllocationInfo {
     let mut total = AllocationInfo { size: 0, alignment: DEFAULT_ALIGNMENT };
-    for desc in descs {
+    for (i, desc) in descs.iter().enumerate() {
         let Some(size) = xg::linear_allocation(desc) else {
             return AllocationInfo { size: u64::MAX, alignment: 0 };
         };
         let at = total.size.next_multiple_of(DEFAULT_ALIGNMENT);
+        each(i, AllocationInfo1 { offset: at, alignment: DEFAULT_ALIGNMENT, size: size as u64 });
         total.size = at.saturating_add(size.min(u64::MAX as usize) as u64);
     }
     total
+}
+
+/// Slot 108, `GetResourceAllocationInfo2`: slot 25's sizing for the newer description, and it also writes where
+/// each resource goes inside the heap.
+///
+/// The description is `D3D12_RESOURCE_DESC1`, which is the plain one with a sampler-feedback mip region appended
+/// ([`xg::ResourceDesc1`]); the region changes no footprint, so this slot shares the arithmetic rather than
+/// restating it. `_visible` is the visible node mask, which one GPU and one adapter index make a formality.
+///
+/// # Safety
+///
+/// `out` must be room for one [`AllocationInfo`], since it is the caller's return slot; `descs` must be room for
+/// `count` descriptions or null; `each` must be room for `count` placements or null.
+pub unsafe extern "system" fn allocation_info2(
+    out: *mut AllocationInfo,
+    _this: *const Header,
+    _visible: u32,
+    count: u32,
+    descs: *const xg::ResourceDesc1,
+    each: *mut AllocationInfo1,
+) -> *mut AllocationInfo {
+    // SAFETY: the title passes `count` descriptions, the contract slot 25 already relies on.
+    let list: &[xg::ResourceDesc1] = if descs.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let plain: Vec<xg::ResourceDesc> = list.iter().map(xg::ResourceDesc1::plain).collect();
+    let info = place_batch(&plain, |i, one| {
+        if !each.is_null() {
+            // SAFETY: the title passes room for `count` entries, and `i` is below `count` because it indexes
+            // the same slice.
+            unsafe { each.add(i).write(one) };
+        }
+    });
+    // SAFETY: the caller's own return slot.
+    unsafe { out.write(info) };
+    out
 }
 
 pub extern "system" fn device_removed_reason(_this: *const Header) -> HResult {
@@ -546,6 +614,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[13] = check_feature_support as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
+    f[108] = allocation_info2 as *const ();
     f[8] = queue::create_command_queue as *const ();
     f[9] = allocator::create_command_allocator as *const ();
     f[14] = heap::create_descriptor_heap as *const ();
@@ -859,5 +928,111 @@ mod tests {
         // quietly accepted: the difference between those two is a bug in the title.
         assert_eq!(unregister_page_pool(std::ptr::null(), 0), com::E_INVALIDARG);
         assert_eq!(unregister_page_pool(std::ptr::null(), 999_999), com::E_INVALIDARG);
+    }
+
+    /// The newer description, built field by field from a plain one.
+    fn desc1(d: &xg::ResourceDesc) -> xg::ResourceDesc1 {
+        xg::ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array: d.depth_or_array,
+            mips: d.mips,
+            format: d.format,
+            samples: d.samples,
+            quality: d.quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [0; 3],
+        }
+    }
+
+    #[test]
+    fn slot_108_and_slot_25_never_disagree_about_the_size_of_a_heap() {
+        let descs = [texture(28, 256, 256), texture(61, 100, 100)];
+        let ones: Vec<xg::ResourceDesc1> = descs.iter().map(desc1).collect();
+        let mut plain = AllocationInfo { size: 0, alignment: 0 };
+        let mut newer = AllocationInfo { size: 0, alignment: 0 };
+        let mut each = [AllocationInfo1::default(); 2];
+        // SAFETY: our own arrays, sized as the counts say.
+        unsafe {
+            allocation_info(&mut plain, std::ptr::null(), 0, 2, descs.as_ptr());
+        }
+        let back = unsafe {
+            allocation_info2(&mut newer, std::ptr::null(), 0, 2, ones.as_ptr(), each.as_mut_ptr())
+        };
+        assert!(std::ptr::eq(back, &newer), "the return value is the caller's own slot");
+        assert_eq!(newer, plain, "two slots sizing one batch must answer one number");
+        assert_eq!(each[0], AllocationInfo1 { offset: 0, alignment: 65536, size: 262144 });
+        assert_eq!(
+            each[1],
+            AllocationInfo1 { offset: 262144, alignment: 65536, size: 12800 },
+            "the second resource starts on the alignment, not hard against the first"
+        );
+        assert_eq!(newer.size, each[1].offset + each[1].size, "the heap ends where its last resource does");
+    }
+
+    #[test]
+    fn a_placement_array_the_title_did_not_offer_is_not_written_to() {
+        let descs = [desc1(&texture(61, 100, 100))];
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        // SAFETY: one description, and a null placement array, which is the caller asking for the total only.
+        unsafe {
+            allocation_info2(&mut out, std::ptr::null(), 0, 1, descs.as_ptr(), std::ptr::null_mut());
+        }
+        assert_eq!(out, AllocationInfo { size: 12800, alignment: 65536 });
+    }
+
+    #[test]
+    fn the_impossible_answer_leaves_the_placements_alone() {
+        // Format 0 has no size, so the batch is impossible and the answer is the documented `u64::MAX`. A
+        // position inside a heap that cannot exist would be a number with no meaning, so none is written —
+        // the sentinels here are what prove it.
+        let descs = [desc1(&texture(61, 100, 100)), desc1(&texture(0, 256, 256))];
+        let sentinel = AllocationInfo1 { offset: u64::MAX, alignment: u64::MAX, size: u64::MAX };
+        let mut each = [sentinel; 2];
+        let mut out = AllocationInfo { size: 7, alignment: 7 };
+        // SAFETY: our own arrays.
+        unsafe {
+            allocation_info2(&mut out, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr());
+        }
+        assert_eq!(out, AllocationInfo { size: u64::MAX, alignment: 0 });
+        assert_eq!(each[0], AllocationInfo1 { offset: 0, alignment: 65536, size: 12800 });
+        assert_eq!(each[1], sentinel, "the failing resource is given no position");
+    }
+
+    #[test]
+    fn the_newer_description_is_read_where_the_title_writes_it() {
+        // The layout proof, done in raw bytes at the header's offsets: if a field sat at the wrong address the
+        // footprint would not be the one the plain description gives for the same texture.
+        //
+        // The buffer is 8-aligned on purpose. The description holds `u64` fields, so the title's own struct is
+        // 8-aligned and reading a slice of it requires no more than that; a plain `[u8; 64]` on the stack is
+        // 1-aligned, which is undefined to hand to `slice::from_raw_parts` — the debug build's precondition
+        // check aborted the first version of this test, and it was right to.
+        #[repr(align(8))]
+        struct Raw([u8; 64]);
+        let mut raw = Raw([0u8; 64]);
+        raw.0[0x00..0x04].copy_from_slice(&3u32.to_ne_bytes()); // dimension: texture 2D
+        raw.0[0x10..0x18].copy_from_slice(&256u64.to_ne_bytes()); // width
+        raw.0[0x18..0x1c].copy_from_slice(&256u32.to_ne_bytes()); // height
+        raw.0[0x1e..0x20].copy_from_slice(&1u16.to_ne_bytes()); // mip levels
+        raw.0[0x20..0x24].copy_from_slice(&28u32.to_ne_bytes()); // format: RGBA8
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let mut one = AllocationInfo1::default();
+        // SAFETY: 64 readable bytes, which is the size of the description, and one placement slot.
+        unsafe {
+            allocation_info2(&mut out, std::ptr::null(), 0, 1, raw.0.as_ptr().cast(), &mut one);
+        }
+        assert_eq!(out.size, 262144, "the same answer the plain description gives");
+        assert_eq!(one.size, 262144);
+        // The sampler-feedback region lives at 0x34 and changes no footprint: fill it and ask again.
+        raw.0[0x34..0x40].copy_from_slice(&[7u8; 12]);
+        // SAFETY: as above.
+        unsafe {
+            allocation_info2(&mut out, std::ptr::null(), 0, 1, raw.0.as_ptr().cast(), &mut one);
+        }
+        assert_eq!(out.size, 262144, "a filled mip region still sizes the same texture");
     }
 }

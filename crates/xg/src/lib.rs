@@ -88,6 +88,58 @@ const _: () = assert!(std::mem::offset_of!(ResourceDesc, quality) == 0x28);
 const _: () = assert!(std::mem::offset_of!(ResourceDesc, layout) == 0x2c);
 const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == 0x30);
 
+/// `D3D12_RESOURCE_DESC1`, the console flavour: the description above with the sampler-feedback mip region the
+/// newer struct adds.
+///
+/// The fields are written out flat rather than nesting [`ResourceDesc`], and that is a layout fact rather than a
+/// style choice. `ResourceDesc` is 0x38 bytes because it pads out after `flags` at 0x30; inside `DESC1` a `u32`
+/// follows `flags` immediately, so the mip region sits at **0x34** and the whole struct is 0x40. Nesting would
+/// have pushed it to 0x38 and 0x48, and every field after `flags` would have been read from the wrong address —
+/// which is invisible until a texture is the wrong size. The reference layer's own `ResourceDesc1` agrees:
+/// `flags` at 48, `mip_region` at 52, size 64.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceDesc1 {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array: u16,
+    pub mips: u16,
+    pub format: u32,
+    pub samples: u32,
+    pub quality: u32,
+    /// On the console this is `0x100 | mode`, as in [`ResourceDesc`].
+    pub layout: u32,
+    pub flags: u32,
+    /// `SamplerFeedbackMipRegion`: three dimensions, zero unless the title uses sampler feedback. It changes no
+    /// footprint, which is why slot 108 shares slot 25's arithmetic.
+    pub mip_region: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<ResourceDesc1>() == 0x40);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, flags) == 0x30);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 0x34);
+
+impl ResourceDesc1 {
+    /// The plain description this starts with: the same fields, in the same order, up to `flags`.
+    pub fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array: self.depth_or_array,
+            mips: self.mips,
+            format: self.format,
+            samples: self.samples,
+            quality: self.quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
+
 /// The bit that says "a swizzle mode follows", as one working implementation spells it.
 const SWIZZLED: u32 = 0x100;
 /// The console library's mode numbers.

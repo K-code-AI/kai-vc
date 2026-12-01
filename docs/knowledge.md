@@ -470,6 +470,15 @@ The same nine-versus-eleven shift affects anything that inherits `ID3D12DeviceCh
 `ID3D12Object` and `ID3D12Pageable` — that every device child answers; the reference answers it on all of them,
 so a child that refuses it is answering a question the title has no reason to expect.
 
+**Nesting a struct inside another one moves everything after it, so mirror the header field by field.**
+`D3D12_RESOURCE_DESC1` is `D3D12_RESOURCE_DESC` plus `SamplerFeedbackMipRegion`. Writing that in Rust as
+`struct ResourceDesc1 { desc: ResourceDesc, mip_region: [u32; 3] }` puts the region at 0x38 and the struct at
+0x48, because `ResourceDesc` is 0x38 — it pads after `flags` at 0x30 when it is the whole struct. In the header
+the fields are one flat list, so a `u32` follows `flags` immediately: the region sits at **0x34** and the struct
+is 0x40. So the fields are written out flat, with `size_of` and `offset_of` asserted as the plain description's
+are. Ours and the reference layer's agree on 48 / 52 / 64, which is the standard to hit: the header and a running
+implementation saying the same numbers.
+
 This title sees the eleven-slot form. The evidence is not the header alone, because the console's identifiers
 are its own (`IID_ID3D12Fence` is `0a753dcf-c4d8-4b91-adf6-be5a60d95a76`, not the PC one): the reference layer
 that runs the title builds a stand-in fence as `Methods<11>` with `Signal` at index 10, and its client-side
