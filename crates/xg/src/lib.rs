@@ -478,8 +478,16 @@ mod tests {
         // SAFETY: a description and a dword of ours.
         unsafe { XGSuggestSwizzleMode(&d, 0, &mut 0u32) };
         let after = tally();
-        assert_eq!(after[0], before[0] + 1, "the in-place count moved");
-        assert_eq!(after[1], before[1], "and nothing else did");
+        // Strictly greater, not `before + 1`. The tally is one counter for the process and cargo runs tests
+        // in threads, so another test's call can land between the two reads — which is exactly how this
+        // assertion failed one morning after passing for weeks. A test that asserts an exact delta on shared
+        // state is asserting a schedule, and the schedule is not what this is about: what matters is that a
+        // resource is counted even when its shape is already in the log, and that counting one kind does not
+        // disturb the others.
+        assert!(after[0] > before[0], "the in-place count moved");
+        assert_eq!(after[1], before[1], "the swizzled count is untouched by an in-place resource");
+        assert_eq!(after[2], before[2], "and so is the multisample count");
+        assert_eq!(after[3], before[3], "and the catch-all");
     }
 
     #[test]

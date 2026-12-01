@@ -560,9 +560,18 @@ reduced but **removed**. With the sampling result on the way out, the pool is bi
 and the card reads; the card writes and the CPU reads; neither direction passes through a copy, a flush, or
 an invalidate.
 
-**What is not proven, as precisely as what is.** A *compute* shader and a *storage buffer* were tested; a
-fragment shader writing to a storage *image* over host memory is the shape a rendered buffer's readback
-actually takes, and it is a different access path. **The Wine case has since been run and holds** (below). The CPU read happens
+**What is not proven, as precisely as what is.** The first result was a *compute* shader and a *storage
+buffer*. An image is the shape a rendered readback takes, and an image brings three things a buffer does not:
+a tiling the driver chooses, a row stride it may pad, and a layout the descriptor carries — any one of which
+could be why the trick survives on a buffer and not on a frame. **`spike/host-write-image.c` tested that and
+it survives**: a 512x512 `R32_UINT` image, `LINEAR`, `GENERAL` initial layout so no transition is done, bound
+over imported host memory and written by a shader, with `rowPitch 2048` — exactly width×4, no padding — read
+back texel-exact on both passes, **native and under Wine**. `R32_UINT` rather than a UNORM format so a written
+uint is a read uint with no rounding in between, and a mismatch indicts the mechanism rather than the format
+conversion.
+
+What is left of the distinction is the **stage**, not the shape: a fragment shader writing to the same
+storage-image descriptor type is the same memory path and is still untested here. **The Wine case has since been run and holds** (below). The CPU read happens
 after the queue is idle, so coherence is proven and concurrency is not: reading while the card is still
 writing is a hazard that needs ordinary pipelining to order it — a barrier or an event, cheap, not a copy.
 And the two directions were proven in separate programs, never interleaved in one loop.
@@ -689,9 +698,10 @@ Anyone re-deriving the per-kind table needs one fresh play session; nothing on d
 
 ## Open
 
-1. **Readback through a rendered path.** The 14.3 GB/s is a compute shader writing a storage *buffer*.
-   A fragment shader writing a storage *image* over host memory is the shape a rendered frame's readback
-   actually takes and is a different access path; both directions interleaved in one loop is untested too.
+1. **Readback through a rendered path.** The image *shape* is settled — `spike/host-write-image.c` writes a
+   linear storage image over host memory and the CPU reads it exactly, native and under Wine. What is left is
+   the **stage**: a fragment shader writing that same descriptor, and both directions interleaved in one
+   loop, are untested.
    And 14.3 GB/s was taken with this agent holding ~100 GB of the machine and its own GPU context, so it is
    a floor — a clean re-run belongs alongside the first measurement that matters.
 2. **Locality per resource kind**, measured from the title's real access patterns rather than from a

@@ -1,0 +1,19 @@
+#version 450
+
+// Writing into an image the CPU owns, through a storage descriptor. R32_UINT rather than a UNORM format on
+// purpose: a uint written here is the uint the CPU reads, with no float division and rounding in between,
+// so a mismatch indicts the mechanism and not the format conversion.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32ui) writeonly uniform uimage2D target;
+
+layout(push_constant) uniform Push {
+    uint seed;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    // Both coordinates and the seed in the value, so a row/column mix-up, a stride error and a stale
+    // dispatch are three different visible failures rather than one.
+    imageStore(target, p, uvec4(pc.seed + uint(p.y * 4093 + p.x)));
+}
