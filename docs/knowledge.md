@@ -43,7 +43,9 @@ rather than from a guess. They are what `crates/xmem` is built to answer.
   A bind names a *view*, and views start wherever the title's allocator put them - `base + 0x1000`, a
   tile inside an atlas, an element offset - so the normal case marked nothing, and an entry nothing
   ever bound is the one input that guarantees `PoolDirect` with an infinite payback. Binding now
-  walks the page table as writes do, and covers every resource a range spans.### The two front doors of unified memory, and what comes in through them
+  walks the page table as writes do, and covers every resource a range spans.
+
+### The two front doors of unified memory, and what comes in through them
 
 Two slots in the device table are where the console's memory model actually enters the layer, and they
 are not the same door. Both were read out of the reference's own table, so the slot numbers and offsets
