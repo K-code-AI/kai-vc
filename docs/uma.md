@@ -480,12 +480,36 @@ So the 20 refreshes cost us nothing by design — and note the order of the argu
 round: the design choice stands because a cost was measured and found not to apply, not because it was
 convenient to assume so.
 
-**One assumption in that argument is untested, and it is the one to test next**: that a host `mprotect` after
-a bind leaves the imported image readable at the same values. It follows from pages being pinned at bind,
-but follows is not measured, and if it is wrong the write-watch and the pool are in each other's way rather
-than cooperating. The test is small — import in place, sample it, `mprotect` the range read-only or remove
-access entirely, sample again, and compare: identical values mean the GPU never consults host permissions,
-and the pool and the fault path can be built independently.
+**That assumption is now measured, and it held at the harsher of the two settings.** The same host memory
+that a shader is sampling from had its CPU access taken away after the bind — first `PAGE_READONLY`, then
+`PAGE_NOACCESS`, in separate runs, each rendering and reading back again against the expected pattern:
+
+```
+ok    after a CPU rewrite, with no flush and no copy, the next frame showed the new texels
+ok    host pages readonly to the CPU, and the card still read the same texels
+ok    host pages noaccess to the CPU, and the card still read the same texels
+```
+
+Three things follow, and they are the load-bearing ones:
+
+- **The GPU does not consult the CPU's page tables after a bind.** The driver pinned the pages then, and it
+  reads pages. So **write-watch and the pool can share memory**: write-protecting a 2 MiB page to learn who
+  wrote it does not take that page away from a shader sampling it, which is the single interaction that the
+  fault path and the pool were assumed to survive without evidence.
+- **Nothing is being read back through our mapping at draw time.** If the driver were doing CPU-side reads
+  through the host pointer to feed the card, a `PAGE_NOACCESS` range would have failed the frame or returned
+  stale data. It did neither. This is the no-hidden-copy result again, arrived at from the opposite direction.
+- **The remaining invalidation is the one that is real.** Removing *access* changes nothing; removing the
+  *mapping* is what an import cannot survive. So the teardown rule the pool needs is narrow — drop the
+  import when pages are about to go away — and protection is not on that list at all.
+
+Two honest bounds on it. The runs are under Wine and winevulkan, where a guest address is the host address;
+the pinning is done by the same kernel and driver either way, but the native case has not been run and
+should be, since the placement decision is still open. And this covers a `SAMPLED` image read by a shader;
+a storage write from a shader into imported host memory is a different access path and is not covered by it.
+
+`spike/host-sample.c` carries the check, with the protection to strip taken from `argv` so each run changes
+one thing and the default run is the original four checks unchanged.
 
 
 ### What importing someone else's memory does to them, and why we can answer it

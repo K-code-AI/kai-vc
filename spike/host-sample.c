@@ -237,7 +237,10 @@ static int matches(const unsigned char *got, int which) {
     return bad == 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* Which protection to strip from the imported host pages before the last frame is drawn. An
+     * argument, not a loop: one variable per run, and each answer means something different. */
+    const char *strip = argc > 1 ? argv[1] : NULL;
     /* Unbuffered, so a crash cannot swallow the report that came before it. */
     setvbuf(stdout, NULL, _IONBF, 0);
     VkInstance instance = VK_NULL_HANDLE;
@@ -803,6 +806,40 @@ int main(void) {
         else {
             printf("FAIL  the next frame still showed the old texels: writes would have to be staged\n");
             failures++;
+        }
+
+        /* The link the pool and the write-watch share, and the last one that was assumed rather than
+         * measured: the driver pinned these pages when the memory was bound, so taking the CPU's access
+         * away afterwards must not change what the card reads. If it does, then write-protecting a page
+         * to learn who wrote it also blinds the GPU, and the two mechanisms cannot live in one pool —
+         * which is the shape half the design is in.
+         *
+         * `readonly` is what a watch leaves a page as. `noaccess` asks the harsher question of whether
+         * the card consults the CPU's page tables at all once a bind has happened. */
+        if (strip != NULL && !failures) {
+            size_t span = (size_t)WIDTH * HEIGHT * 4 + (size_t)alignment;
+            DWORD want = strcmp(strip, "noaccess") == 0 ? PAGE_NOACCESS : PAGE_READONLY;
+            DWORD was = 0;
+            if (!VirtualProtect(host, span, want, &was)) {
+                printf("FAIL  could not make the host pages %s: %lu\n", strip, GetLastError());
+                failures++;
+            } else {
+                render(0, 0.0f, 0.0f);
+                if (failures)
+                    goto done;
+                if (matches((const unsigned char *)readback_map, 1))
+                    printf("ok    host pages %s to the CPU, and the card still read the same texels\n", strip);
+                else {
+                    printf("FAIL  making the host pages %s changed what the card read: the GPU follows the CPU's\n"
+                           "      permissions, so a write-watch on a page would take it away from the shader too\n",
+                           strip);
+                    failures++;
+                }
+                /* Put it back whether or not the frame matched: the teardown writes through this
+                 * memory, and leaving it inaccessible would fail the cleanup rather than the test. */
+                if (!VirtualProtect(host, span, was, &was))
+                    printf("note  could not restore the host pages' protection: %lu\n", GetLastError());
+            }
         }
     }
 
