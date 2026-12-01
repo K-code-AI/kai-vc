@@ -1,0 +1,316 @@
+//! `xg_xs.dll` — the console's texture layout library, and the one answer in it that decides how
+//! much memory the layer has to copy.
+//!
+//! The title imports two functions: `XGSuggestSwizzleMode` and `XGCreateTextureComputer`. It calls
+//! the first when it creates a texture whose layout it has not already fixed, and **uses the answer**
+//! in the `layout` field of the description it hands `D3D12`. That makes this the cheapest place in
+//! the whole layer to delete work: a texture the title agrees to make linear can be written straight
+//! into host memory the card samples, and no upload copy exists for it. A texture the title makes
+//! tiled has to be laid out by someone, and that someone is us, on every byte.
+//!
+//! # The policy, and why it is not "everything linear"
+//!
+//! `spike/uma-probe.c` measured this driver: a `SAMPLED` image over a host allocation is creatable
+//! with **linear** tiling, and **optimal tiling over host memory is refused** — optimal asks for
+//! memory types the host allocation cannot offer. So linear is not a preference here, it is the only
+//! layout that exists on the side of the boundary we want the data on.
+//!
+//! But render targets and depth buffers are not sampled-from-host-memory resources. The card writes
+//! them, it wants them tiled, and pushing them into host memory would fight the driver rather than
+//! use it. So the answer differs by what the texture is for:
+//!
+//! | The texture | Answer | Why |
+//! |---|---|---|
+//! | 1D | linear | the console library says so too |
+//! | render target or depth | the console's mode | the card owns it, and it lives in card memory |
+//! | anything else — the streamed assets | **linear** | host-backed, sampled directly, no upload copy |
+//!
+//! The last row is where the measured 51.6 ms of copies lives.
+//!
+//! # What is not yet here
+//!
+//! `XGCreateTextureComputer` is refused rather than faked. A computer is the texture layout library:
+//! mip and slice offsets, block sizes for every compressed format, and the copy in and out of a
+//! subresource. Getting any of it wrong does not fail, it produces scrambled pixels three minutes
+//! later, so it is a thing to build properly and not a thing to stub. See `docs/uma.md`.
+//!
+//! # The encoding is inferred, and said so
+//!
+//! The `layout` field of the console's `D3D12_RESOURCE_DESC` carries `0x100 | mode`. That shape comes
+//! from one implementation that runs this title, not from a Microsoft header, and the mode values are
+//! what that implementation's enum says. Until the title has run, the honest position is: the answer
+//! is logged once per distinct question, so the first ordinary log says whether the title accepted
+//! what we said or overrode it.
+
+// The names are the API's, spelled as the title's import table spells them.
+#![allow(non_snake_case)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A Windows `HRESULT`.
+pub type HResult = i32;
+
+const S_OK: HResult = 0;
+const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
+
+/// `D3D12_RESOURCE_DESC`, console flavour. The layout field is the one that carries the answer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceDesc {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array: u16,
+    pub mips: u16,
+    pub format: u32,
+    pub samples: u32,
+    pub quality: u32,
+    /// On the console this is `0x100 | mode`; see the module comment.
+    pub layout: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ResourceDesc>() == 0x38);
+
+// The offsets are what the title reads and writes. Pinned by hand, in the same style as
+// `xmem`'s working set, because a reordered field here reads as a texture of the wrong size.
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, dimension) == 0x00);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, alignment) == 0x08);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, width) == 0x10);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, height) == 0x18);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, depth_or_array) == 0x1c);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, mips) == 0x1e);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, format) == 0x20);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, samples) == 0x24);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, quality) == 0x28);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, layout) == 0x2c);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == 0x30);
+
+/// The bit that says "a swizzle mode follows", as one working implementation spells it.
+const SWIZZLED: u32 = 0x100;
+/// The console library's mode numbers. Zero is the linear one, which is the answer we want most often.
+const MODE_LINEAR: u32 = 0;
+/// The 64 KiB mode that implementation picks for depth, and the render-target mode respectively.
+const MODE_DEPTH: u32 = 6;
+const MODE_RENDER: u32 = 4;
+
+const TEXTURE_1D: u32 = 2;
+const ALLOW_RENDER_TARGET: u32 = 1;
+const ALLOW_DEPTH_STENCIL: u32 = 2;
+
+/// Whether to hand the title the console's layout or ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Streamed assets linear, so they can be sampled out of host memory with no upload.
+    HostSampled,
+    /// What the console library would have said, for comparison runs.
+    ConsoleLike,
+}
+
+static POLICY_CONSOLE: AtomicBool = AtomicBool::new(false);
+
+/// Read the policy once, from `XG_SWIZZLE=console`.
+///
+/// A switch rather than a compile-time choice because the question — does the title honour a linear
+/// answer for its streamed textures? — can only be settled by running it, and settling it must not
+/// need a rebuild.
+pub fn policy() -> Policy {
+    if POLICY_CONSOLE.load(Ordering::Relaxed) {
+        return Policy::ConsoleLike;
+    }
+    static READ: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READ.get_or_init(|| {
+        if let Ok(v) = std::env::var("XG_SWIZZLE") {
+            POLICY_CONSOLE.store(v.trim().eq_ignore_ascii_case("console"), Ordering::Relaxed);
+        }
+    });
+    if POLICY_CONSOLE.load(Ordering::Relaxed) {
+        Policy::ConsoleLike
+    } else {
+        Policy::HostSampled
+    }
+}
+
+/// The mode number a texture should get, before the `0x100` bit that says a mode is present.
+pub fn mode_for(desc: &ResourceDesc, policy: Policy) -> u32 {
+    // A 1D texture is linear in both policies, so the branch order below only matters for 2D and up.
+    if desc.dimension == TEXTURE_1D {
+        return MODE_LINEAR;
+    }
+    let target = desc.flags & ALLOW_RENDER_TARGET != 0;
+    let depth = desc.flags & ALLOW_DEPTH_STENCIL != 0;
+    match policy {
+        // The card writes these; they live in card memory and the console's modes are right for them.
+        _ if target || depth || policy == Policy::ConsoleLike => {
+            if depth {
+                MODE_DEPTH
+            } else if target {
+                MODE_RENDER
+            } else {
+                // The console library's default for a plain texture.
+                3
+            }
+        }
+        // The streamed case: written by the CPU into host memory, sampled from there.
+        _ => MODE_LINEAR,
+    }
+}
+
+/// Said once per distinct answer, so the ordinary log tells us whether the title took it.
+static SAID: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+
+fn report_once(desc: &ResourceDesc, mode: u32) {
+    let key = (desc.dimension << 24) | (desc.flags << 8) | mode;
+    let said = SAID.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut log = said.lock().unwrap_or_else(|p| p.into_inner());
+    if log.contains(&key) {
+        return;
+    }
+    log.push(key);
+    let what = if mode == MODE_LINEAR {
+        "linear"
+    } else {
+        "tiled"
+    };
+    println!(
+        "xg: {}x{} dims {} flags {:#x} -> {what} (mode {mode})",
+        desc.width, desc.height, desc.dimension, desc.flags
+    );
+}
+
+/// `XGSuggestSwizzleMode(desc, flags, out)` — the title asks, and puts the answer in its own
+/// description. Nulls are refused rather than guessed at.
+///
+/// # Safety
+///
+/// `desc` and `out` must be the title's own description and its own dword, or null. The Windows
+/// contract, unchanged: a non-null pointer that names nothing is the caller's bug to take.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn XGSuggestSwizzleMode(desc: *const ResourceDesc, flags: u32, out: *mut u32) -> HResult {
+    let _ = flags;
+    if desc.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: both checked non-null above; they are the title's own description and its own dword.
+    let d = unsafe { *desc };
+    let mode = mode_for(&d, policy());
+    // SAFETY: `out` checked non-null.
+    unsafe { *out = SWIZZLED | mode };
+    report_once(&d, mode);
+    S_OK
+}
+
+/// `XGCreateTextureComputer(desc, flags, riid, out)` — refused, on purpose, see the module comment.
+///
+/// A computer is asked for mip offsets, slice offsets, subresource sizes, and the copy between a
+/// linear buffer and tiled memory, for every compressed format this title streams. A guess at any of
+/// it does not fail loudly; it draws scrambled geometry minutes later. The refusal is the honest
+/// answer until the layout library behind it is built.
+///
+/// # Safety
+///
+/// `out` must be writable room for one pointer, or null.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn XGCreateTextureComputer(
+    desc: *const ResourceDesc,
+    flags: u32,
+    riid: *const u8,
+    out: *mut *mut core::ffi::c_void,
+) -> HResult {
+    let _ = (desc, flags, riid);
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; writing the failure code needs no other guarantee.
+    unsafe { *out = std::ptr::null_mut() };
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        println!("xg: XGCreateTextureComputer refused — the texture layout library is not built yet");
+    }
+    E_NOTIMPL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(dimension: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            width: 1024,
+            height: 1024,
+            mips: 1,
+            format: 70,
+            flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_streamed_texture_is_answered_linear() {
+        // The row that deletes the upload copy.
+        assert_eq!(mode_for(&desc(3, 0), Policy::HostSampled), MODE_LINEAR);
+    }
+
+    #[test]
+    fn a_render_target_keeps_the_cards_mode() {
+        // Pushing a target into host memory fights the driver; the card owns these.
+        assert_eq!(
+            mode_for(&desc(3, ALLOW_RENDER_TARGET), Policy::HostSampled),
+            MODE_RENDER
+        );
+        assert_eq!(
+            mode_for(&desc(3, ALLOW_DEPTH_STENCIL), Policy::HostSampled),
+            MODE_DEPTH
+        );
+    }
+
+    #[test]
+    fn one_dimension_is_linear_in_both_policies() {
+        assert_eq!(mode_for(&desc(TEXTURE_1D, 0), Policy::HostSampled), MODE_LINEAR);
+        assert_eq!(mode_for(&desc(TEXTURE_1D, 0), Policy::ConsoleLike), MODE_LINEAR);
+    }
+
+    #[test]
+    fn the_console_policy_never_answers_linear_for_2d() {
+        let m = mode_for(&desc(3, 0), Policy::ConsoleLike);
+        assert_ne!(m, MODE_LINEAR, "comparison runs must look like the console library");
+    }
+
+    #[test]
+    fn the_layout_word_says_a_mode_is_present() {
+        let d = desc(3, 0);
+        let mut out = 0xffff_ffffu32;
+        // SAFETY: both are ours.
+        let hr = unsafe { XGSuggestSwizzleMode(&d, 0, &mut out) };
+        assert_eq!(hr, S_OK);
+        assert_ne!(out & SWIZZLED, 0, "the bit that says a mode follows");
+        assert_eq!(out & !SWIZZLED, mode_for(&d, policy()));
+    }
+
+    #[test]
+    fn a_null_description_or_a_null_answer_is_refused_without_writing() {
+        let mut out = 0xdead_beefu32;
+        // SAFETY: null in, which is the case under test.
+        assert_eq!(unsafe { XGSuggestSwizzleMode(std::ptr::null(), 0, &mut out) }, E_INVALIDARG);
+        assert_eq!(out, 0xdead_beef, "and the caller's memory is untouched");
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { XGSuggestSwizzleMode(&desc(3, 0), 0, std::ptr::null_mut()) },
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn the_computer_is_refused_rather_than_invented() {
+        let mut p: *mut core::ffi::c_void = std::ptr::without_provenance_mut(0x1);
+        let d = desc(3, 0);
+        let iid = [0u8; 16];
+        // SAFETY: our own memory; the null interface id is a stand-in for a real one.
+        let hr = unsafe { XGCreateTextureComputer(&d, 0, iid.as_ptr(), &mut p) };
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(p.is_null(), "a refusal must not leave a plausible pointer behind");
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "xg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "xg_xs.dll: which texture layout the title is told to use, which is what decides how much gets copied."
+
+[features]
+# Off by default; see `crates/xmem`. Turns the two functions into exports a Windows image binds to.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]

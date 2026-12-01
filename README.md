@@ -58,7 +58,7 @@ Full reasoning is in the commit that made each one; `git log` is the record.
 
 ## What exists
 
-Nine crates, each tested, each with its measurements in `docs/uma.md`:
+Eleven crates, each tested, each with its measurements in `docs/uma.md`:
 
 | | |
 |---|---|
@@ -69,7 +69,7 @@ Nine crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/submit` | submission bookkeeping that costs what changed: writes name themselves, flushes read the list, guard spans merge — measured 0.002–0.003 ms a frame against 0.020 ms for the bare walk the reference shape paid |
 | `crates/win64` | the Microsoft x64 calling convention proven against this compiler in both directions, with hand-written machine code as the other side — and the rule it found: **a panic across a foreign ABI cannot unwind, so no export may ever panic** |
 | `crates/pe` | the title's image read without running it: headers, sections, imports, TLS — **68 DLLs and 587 functions, of which 7 modules and 37 functions are ours to write**, `xmem.dll`'s twelve being the whole unified-memory surface |
-| `crates/xmem` | the twelve `xmem.dll` entry points, exported `extern "win64"` and checked name-for-name against the title's import table, over a ledger that reports the **title's** memory and never our process's — a title told it is over budget stops streaming detail in. Allocation goes through a `Backing` the loader installs, so nothing is invented before the pool exists |
+| `crates/xg` | `xg_xs.dll`: the one answer — which layout a texture gets — that decides how much of the title's data has to be copied at all. Streamed assets are answered **linear**, because linear is the only layout this driver accepts over host memory; render targets keep the card's modes | | `crates/xmem` | the twelve `xmem.dll` entry points, exported `extern "win64"` and checked name-for-name against the title's import table, over a ledger that reports the **title's** memory and never our process's — a title told it is over budget stops streaming detail in. Allocation goes through a `Backing` the loader installs, so nothing is invented before the pool exists |
 | `crates/pe --example exports` | the check that a DLL we built is the DLL the title wants: it reads our export table and the title's import table and diffs them. `xmem.dll`, cross-compiled here with `cargo xwin`, is an **exact match** — twelve names, nothing extra |
 | `crates/xmem --example probe` | the same DLL run under Wine, in a private prefix, sixteen checks including a 2 MB-aligned allocation that both ends of it hold what was written — the one check a stub cannot pass. **All sixteen pass** (wine 11.0, 2026-11-30) |
 | `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing`. Also where `xmem`'s `Backing` is implemented over the pool, so the title's allocations land in real huge-backed memory |
