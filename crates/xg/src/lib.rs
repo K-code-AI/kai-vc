@@ -169,25 +169,131 @@ pub fn mode_for(desc: &ResourceDesc, policy: Policy) -> u32 {
     }
 }
 
+/// Whether a resource's bytes are rows, which is the single question the pool lives or dies on, asked
+/// per resource rather than in the abstract.
+///
+/// The point of naming this separately from [`mode_for`] is that `mode_for` answers a question the title
+/// asks, while this answers the question we cannot ask: given what the title actually creates, how much
+/// of its texture set can be sampled where it lies. That is not knowable from a header — it is a property
+/// of this title's content, and the first ordinary launch measures it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampleability {
+    /// Rows, one after another. An imported host image *is* this, so it samples with no copy at all.
+    InPlace,
+    /// A console swizzle: the bytes are not rows, and sampling them in place reads scrambled pixels.
+    /// The number is the mode byte when one was given, and 0 when the layout was left to be inferred.
+    Swizzled(u32),
+    /// More than one sample per pixel. Whether that can sit in host memory at all is its own experiment;
+    /// nothing here claims it can.
+    Multisampled,
+    /// Not a texture shape we read. A buffer reaches here, and so does any dimension we have not seen.
+    NotATexture,
+}
+
+/// The dimensions we have seen spelled: 2 is 1D and 3 is 2D. Console numbering is its own — it is one
+/// past PC's for the cases we know — so anything else is reported by number and treated as not a texture
+/// rather than guessed at. A 3D texture is the likely case here, and being conservative costs a log line,
+/// not correctness.
+const DIM_1D: u32 = 2;
+const DIM_2D: u32 = 3;
+
+/// What the layout field means for a resource the title is making, as opposed to what we would answer for
+/// one it asks us about. Bare `0` is not linear: it is "no mode given", and the title's own flags then
+/// pick a swizzle — a depth buffer's 64 KB Z, a render target's 64 KB R, everything else a 4 KB swizzle.
+pub fn sampleability(desc: &ResourceDesc) -> Sampleability {
+    if desc.dimension != DIM_1D && desc.dimension != DIM_2D {
+        return Sampleability::NotATexture;
+    }
+    if desc.samples > 1 {
+        return Sampleability::Multisampled;
+    }
+    match desc.layout {
+        1 => Sampleability::InPlace,
+        0 => Sampleability::Swizzled(0),
+        l if l & !0xff == SWIZZLED => {
+            if l & 0xff == MODE_LINEAR {
+                Sampleability::InPlace
+            } else {
+                Sampleability::Swizzled(l & 0xff)
+            }
+        }
+        // An encoding we do not read is treated as not-rows. The design degrades to a copy, which is the
+        // state of every other layer, rather than to wrong pixels, which is nobody's.
+        _ => Sampleability::Swizzled(desc.layout & 0xff),
+    }
+}
+
+/// Running counts, so one line of the ordinary log carries the ratio the whole design is judged on.
+static COUNTS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+fn bump(which: usize) -> u64 {
+    COUNTS[which].fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The four counts, in the order the enum lists them.
+pub fn tally() -> [u64; 4] {
+    let mut out = [0u64; 4];
+    for (slot, cell) in out.iter_mut().zip(COUNTS.iter()) {
+        *slot = cell.load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// The name a log line uses for a verdict, with the mode number when there is one.
+pub fn name(v: Sampleability) -> String {
+    match v {
+        Sampleability::InPlace => "in place".to_string(),
+        Sampleability::Swizzled(0) => "swizzled (inferred from flags)".to_string(),
+        Sampleability::Swizzled(m) => format!("swizzled (mode {m})"),
+        Sampleability::Multisampled => "multisampled".to_string(),
+        Sampleability::NotATexture => "not a texture".to_string(),
+    }
+}
+
 /// Said once per distinct answer, so the ordinary log tells us whether the title took it.
 static SAID: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
 
 fn report_once(desc: &ResourceDesc, mode: u32) {
+    // Counted every time, printed only when the shape is new: the ratio is the measurement and the title
+    // may create ten thousand textures of one shape, which the log should summarise rather than recite.
+    let seen = bump(match sampleability(desc) {
+        Sampleability::InPlace => 0,
+        Sampleability::Swizzled(_) => 1,
+        Sampleability::Multisampled => 2,
+        Sampleability::NotATexture => 3,
+    });
+
     let key = (desc.dimension << 24) | (desc.flags << 8) | mode;
     let said = SAID.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let mut log = said.lock().unwrap_or_else(|p| p.into_inner());
-    if log.contains(&key) {
+    let fresh = !log.contains(&key);
+    if fresh {
+        log.push(key);
+    }
+    if !fresh && seen % 4096 != 0 {
         return;
     }
-    log.push(key);
-    let what = if mode == MODE_LINEAR {
-        "linear"
-    } else {
-        "tiled"
-    };
+    let t = tally();
     println!(
-        "xg: {}x{} dims {} flags {:#x} -> {what} (mode {mode})",
-        desc.width, desc.height, desc.dimension, desc.flags
+        "xg: {}x{} mips {} fmt {:#x} dims {} samples {} layout {:#x} flags {:#x} -> {} | {} in place, {} swizzled, {} msaa, {} other",
+        desc.width,
+        desc.height,
+        desc.mips,
+        desc.format,
+        desc.dimension,
+        desc.samples,
+        desc.layout,
+        desc.flags,
+        name(sampleability(desc)),
+        t[0],
+        t[1],
+        t[2],
+        t[3]
     );
 }
 
@@ -324,6 +430,58 @@ mod tests {
         assert_eq!(hr, E_NOTIMPL);
         assert!(p.is_null(), "a refusal must not leave a plausible pointer behind");
     }
+    #[test]
+    fn a_layout_of_one_is_in_place_and_a_bare_zero_is_not() {
+        // The whole design rests on this distinction, and the bug that came from missing it was that bare
+        // zero looked like "linear" to us.
+        let mut d = desc(3, 0);
+        d.layout = 1;
+        assert_eq!(sampleability(&d), Sampleability::InPlace);
+        d.layout = 0x101;
+        assert_eq!(sampleability(&d), Sampleability::InPlace, "0x100 | 1 says linear explicitly");
+        d.layout = 0;
+        assert_eq!(
+            sampleability(&d),
+            Sampleability::Swizzled(0),
+            "bare 0 means the title infers a swizzle from its own flags"
+        );
+        d.layout = 0x104;
+        assert_eq!(sampleability(&d), Sampleability::Swizzled(4));
+        d.layout = 0x200;
+        assert_eq!(
+            sampleability(&d),
+            Sampleability::Swizzled(0),
+            "an encoding we do not read is treated as not-rows: a copy, never wrong pixels"
+        );
+    }
+
+    #[test]
+    fn shapes_that_are_not_plain_2d_textures_are_named_as_such() {
+        let mut d = desc(3, 0);
+        d.layout = 1;
+        d.samples = 4;
+        assert_eq!(sampleability(&d), Sampleability::Multisampled, "rows at 4x is not rows");
+        d.samples = 1;
+        d.dimension = 0;
+        assert_eq!(sampleability(&d), Sampleability::NotATexture);
+        d.dimension = 9;
+        assert_eq!(sampleability(&d), Sampleability::NotATexture, "an unseen dimension is not guessed at");
+        d.dimension = DIM_2D;
+        assert_eq!(sampleability(&d), Sampleability::InPlace, "and 3 is 2D, so it is back to rows");
+    }
+
+    #[test]
+    fn every_resource_is_counted_even_when_the_log_line_is_new_only_once() {
+        let before = tally();
+        let mut d = desc(3, 0);
+        d.layout = 1;
+        // SAFETY: a description and a dword of ours.
+        unsafe { XGSuggestSwizzleMode(&d, 0, &mut 0u32) };
+        let after = tally();
+        assert_eq!(after[0], before[0] + 1, "the in-place count moved");
+        assert_eq!(after[1], before[1], "and nothing else did");
+    }
+
     #[test]
     fn a_streamed_texture_is_answered_with_the_linear_mode_and_not_with_swizzle_zero() {
         // The value on the wire, not the constant: MODE_LINEAR was 0, so the exported call answered
