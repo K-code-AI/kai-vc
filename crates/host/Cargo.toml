@@ -6,7 +6,11 @@ license.workspace = true
 description = "The frame: pool, watch and residency in one place, with the host's own cost printed."
 
 [dependencies]
+device = { path = "../device" }
 pool = { path = "../pool" }
 resident = { path = "../resident" }
 xmem = { path = "../xmem" }
 watch = { path = "../watch" }
+
+[dev-dependencies]
+xg = { path = "../xg" }

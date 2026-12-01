@@ -56,6 +56,10 @@ fn main() {
 			// SAFETY: inside the pool, one page per registered resource.
 			unsafe { *((base + i * 2 * HUGE) as *mut u8) = frame as u8 };
 		}
+		// The seam: what the title placed since the last frame becomes a residency entry. This example creates
+		// nothing through the device, so it drains an empty queue — but it is on the frame's path in the real
+		// layer, and its cost belongs in the number printed below rather than outside it.
+		host.adopt();
 		let line = host.end_frame();
 		times.push(line.host);
 		saved += line.not_copied;

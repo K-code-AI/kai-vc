@@ -58,9 +58,11 @@ dependencies = [
 name = "host"
 version = "0.1.0"
 dependencies = [
+ "device",
  "pool",
  "resident",
  "watch",
+ "xg",
  "xmem",
 ]
 

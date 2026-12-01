@@ -20,6 +20,26 @@ use resident::{FrameReport, Model, Residency, Tier};
 use watch::scan::Scan;
 
 /// What one frame cost and changed. This is the row the ordinary log writes.
+/// The dimensions `xg` reads as textures: 2 is 1D and 3 is 2D, which is where the console puts them too.
+const DIM_1D: u32 = 2;
+const DIM_2D: u32 = 3;
+
+/// What one [`Host::adopt`] did with the ledger's events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adoption {
+	/// Placements inside the pool, made known to residency.
+	pub placed: usize,
+	/// Releases seen. Not acted on — see [`Host::adopt`].
+	pub released: usize,
+	/// Placements at an address outside our pool.
+	pub outside: usize,
+	/// A footprint different from the one already recorded at that address. Residency keeps the first shape
+	/// until forgetting is designed, so this count keeps the gap visible instead of silent.
+	pub replaced: usize,
+	/// The ledger had dropped events, so the live set was rescanned and `placed` may repeat work.
+	pub rescanned: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameLine {
 	pub frame: u64,
@@ -39,6 +59,10 @@ pub struct FrameLine {
 	/// crosses the link. The baseline to compare against is the reference line's measured copy volume —
 	/// 48.6 MB a frame out of the CPU at 1.79 GB/s — because this number is that table deleted.
 	pub not_copied: usize,
+	/// Resources the title placed in the pool since the last frame, and made the layer's business by
+	/// [`Host::adopt`]. Zero with a title that has created resources is not "nothing happened" — it means the
+	/// seam is not wired, which is why it is printed rather than logged.
+	pub placed: usize,
 	/// Whether the pool is being watched. Unwatched is a degraded mode, not a normal one, and it
 	/// belongs in every line while it lasts.
 	pub watched: bool,
@@ -48,11 +72,12 @@ impl std::fmt::Display for FrameLine {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(
 			f,
-			"frame {:>6}: host {:>7.1} us | bound {:>4} | dirty {:>4} pages {:>5} MB | moves {} \
-			 ({:>4} KB) | considered {:>4} | not copied {:>6.1} MB | watch {}",
+			"frame {:>6}: host {:>7.1} us | bound {:>4} | placed {:>4} | dirty {:>4} pages {:>5} MB | \
+			 moves {} ({:>4} KB) | considered {:>4} | not copied {:>6.1} MB | watch {}",
 			self.frame,
 			self.host.as_secs_f64() * 1e6,
 			self.bound,
+			self.placed,
 			self.dirty_pages,
 			self.dirty_bytes / (1 << 20),
 			self.moves,
@@ -81,6 +106,11 @@ pub struct Host {
 	host_work: Duration,
 	/// Writes declared by callers while unwatched.
 	declared: Vec<(usize, usize)>,
+	/// What the title has placed where, as the seam last saw it: address to footprint. Kept so a different
+	/// footprint arriving at a known address is counted rather than swallowed — see [`Adoption::replaced`].
+	adopted: std::collections::HashMap<usize, usize>,
+	/// Placements taken since the last frame, for the count in the line.
+	placed: usize,
 	/// Bytes this frame wrote into resources sampled in place. See [`Host::credit`].
 	not_copied: usize,
 	frame: u64,
@@ -115,6 +145,8 @@ impl Host {
 			bound: 0,
 			host_work: Duration::ZERO,
 			declared: Vec::new(),
+			adopted: std::collections::HashMap::new(),
+			placed: 0,
 			not_copied: 0,
 			frame: 0,
 		}
@@ -130,6 +162,74 @@ impl Host {
 
 	pub fn register(&mut self, addr: usize, bytes: usize, texels: usize, locality: Locality) {
 		self.resident.register(addr, bytes, texels, locality);
+	}
+
+	/// Take what the title has placed since the last call and make residency aware of it.
+	///
+	/// This is the seam the design lives on: the title tells `device` an address and a description, the ledger
+	/// remembers it, and here it becomes a residency entry — which is what lets the placement model, the write
+	/// watch and the eventual import talk about the same resource instead of three guesses about the same bytes.
+	///
+	/// Whoever runs the frame calls it once, because the ledger's queue is bounded and this is what bounds it.
+	/// Nothing here touches the card: adoption makes a resource *known*, and the import that would make it
+	/// sampleable is still the next step.
+	pub fn adopt(&mut self) -> Adoption {
+		let start = Instant::now();
+		let mut out = Adoption::default();
+		let batch = device::placements::take_pending();
+		if batch.missed {
+			// Events were dropped because nobody drained them, so the events are not the truth. Reconcile
+			// against what the ledger still holds — which recovers every live placement but not the releases,
+			// because this layer does not forget residency entries yet.
+			out.rescanned = true;
+			for placement in device::placements::live() {
+				if self.adopt_one(placement, &mut out) {
+					out.placed += 1;
+				}
+			}
+		}
+		for (change, placement) in batch.events {
+			match change {
+				device::placements::Change::Placed => {
+					if self.adopt_one(placement, &mut out) {
+						out.placed += 1;
+					}
+				}
+				// Counted, not acted on: forgetting a residency entry means unwinding the page coverage that
+				// points at it, and deciding what a released resource's pages mean is a change to that model
+				// rather than something to do in passing here.
+				device::placements::Change::Released => out.released += 1,
+			}
+		}
+		self.placed += out.placed;
+		self.host_work += start.elapsed();
+		out
+	}
+
+	/// One placement into residency. Returns whether the address was ours at all.
+	fn adopt_one(&mut self, p: device::placements::Placement, out: &mut Adoption) -> bool {
+		let addr = p.address as usize;
+		let inside = addr >= self.pool.addr() && addr < self.pool.addr() + self.pool.len();
+		if !inside {
+			// The title placed a resource outside the pool we were told to own. Counted rather than assumed to
+			// be our bug: it may be memory that was never ours to sample, and the count is what tells those two
+			// cases apart in a log.
+			out.outside += 1;
+			return false;
+		}
+		if self.adopted.get(&addr).is_some_and(|known| *known != p.footprint) {
+			out.replaced += 1;
+		}
+		self.adopted.insert(addr, p.footprint);
+		// Mip-zero texels as the sampling proxy, and the locality the shape implies: a texture is sampled at
+		// coordinates arriving in screen order, which is `Scattered`; anything else — a buffer, a shape we do
+		// not read — is walked, which is `Coherent`. Overestimating a mipped texture's texels biases the model
+		// toward a device-local copy, which is the behaviour we already know how to pay for.
+		let texture = p.dimension == DIM_1D || p.dimension == DIM_2D;
+		let texels = if texture { (p.width as usize).saturating_mul(p.height.max(1) as usize) } else { 0 };
+		let locality = if texture { Locality::Scattered } else { Locality::Coherent };
+		self.resident.register(addr, p.footprint, texels, locality);
+		true
 	}
 
 	/// Credit the frame for writes the card does not need anyone to copy.
@@ -217,6 +317,7 @@ impl Host {
 			moves: moves.len(),
 			boundary_bytes: copied_bytes,
 			considered,
+			placed: std::mem::take(&mut self.placed),
 			not_copied: std::mem::replace(&mut self.not_copied, 0),
 			watched: self.watch.is_some(),
 		};
@@ -229,6 +330,140 @@ impl Host {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The ledger is one index shared by every test in this binary, and `adopt` drains whatever is on it, so the
+	/// tests that place and adopt take turns. Without this a count includes someone else's resource, which is a
+	/// wrong test rather than a wrong layer — the same reason the ledger's own observer tests do it.
+	static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+	/// Place a resource the way the title does: through the device's own slot, with an address and a description.
+	/// Nothing in these tests reaches into the ledger directly, because that is not how a placement happens and a
+	/// test that bypasses the entry point proves the wiring that does not exist.
+	fn place_at(address: usize, width: u64, height: u32) -> *mut std::ffi::c_void {
+		let desc = xg::ResourceDesc {
+			dimension: 3,
+			width,
+			height,
+			mips: 1,
+			format: 28,
+			layout: 1,
+			..Default::default()
+		};
+		let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+		// SAFETY: `DEVICE` is the device this layer would hand the title, the description is a value we own for
+		// the call, and `out` is a live pointer for the object the call promises to write.
+		let hr = unsafe {
+			device::resource::create_placed_resource_at_address(
+				&device::DEVICE,
+				address as u64,
+				&desc,
+				1,
+				std::ptr::null(),
+				&device::resource::IID_RESOURCE,
+				&mut out,
+			)
+		};
+		assert_eq!(hr, 0, "a resource at an address the pool owns is created");
+		assert!(!out.is_null());
+		out
+	}
+
+	/// Let go the way the title does: slot 2 of the object's own table.
+	unsafe fn release(object: *mut std::ffi::c_void) {
+		// SAFETY: the object came from our own create path, so its first word is a table whose third slot is the
+		// release that reclaims it.
+		unsafe {
+			let table = *(object as *const *const *const ());
+			let release = std::mem::transmute::<
+				*const (),
+				unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+			>(*table.add(2));
+			release(object);
+		}
+	}
+
+	#[test]
+	fn a_resource_the_title_places_becomes_something_the_placement_model_knows() {
+		let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let at = host.pool().addr() + 2 * HUGE;
+		drop(device::placements::take_pending());
+		let object = place_at(at, 256, 256);
+
+		let adoption = host.adopt();
+		assert_eq!(adoption.placed, 1, "the placement crossed the seam");
+		assert_eq!(adoption.outside, 0);
+		assert_eq!(
+			host.resident.tier_of(at),
+			Some(Tier::PoolDirect),
+			"and residency has an opinion about it, which is what the import will act on"
+		);
+
+		unsafe { release(object) };
+		let after = host.adopt();
+		assert_eq!(after.released, 1, "the release arrives too, through the object's own slot");
+		assert_eq!(host.resident.tier_of(at), Some(Tier::PoolDirect), "and is not acted on yet, by design");
+	}
+
+	#[test]
+	fn a_placement_outside_the_pool_is_counted_and_left_alone() {
+		let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		// An address past the end. Nothing is written there: the create path records and sizes, it does not
+		// touch the memory, which is why an unmapped address is a legitimate thing to test.
+		let at = host.pool().addr() + host.pool().len() + 4 * HUGE;
+		drop(device::placements::take_pending());
+		let object = place_at(at, 64, 64);
+
+		let adoption = host.adopt();
+		assert_eq!(adoption.outside, 1, "the title placed it somewhere we were not told to own");
+		assert_eq!(adoption.placed, 0, "and we do not claim a resource that is not ours");
+		assert_eq!(host.resident.tier_of(at), None, "so the model knows nothing about it, rather than guessing");
+		unsafe { release(object) };
+	}
+
+	#[test]
+	fn a_different_footprint_at_a_known_address_is_reported_rather_than_swallowed() {
+		let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let at = host.pool().addr() + 4 * HUGE;
+		drop(device::placements::take_pending());
+		let first = place_at(at, 256, 256);
+		assert_eq!(host.adopt().placed, 1);
+		let second = place_at(at, 128, 128);
+		let adoption = host.adopt();
+		assert_eq!(adoption.replaced, 1, "the address is reused for something a different size");
+		assert_eq!(adoption.placed, 1, "and the newest placement is the one we count");
+		unsafe { release(first) };
+		unsafe { release(second) };
+		host.adopt();
+	}
+
+	#[test]
+	fn the_frame_line_says_when_the_title_placed_anything() {
+		let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let at = host.pool().addr() + HUGE;
+		drop(device::placements::take_pending());
+		let object = place_at(at, 64, 64);
+		host.adopt();
+		let line = host.end_frame();
+		assert_eq!(line.placed, 1, "printed, because a silent zero would look like a title that creates nothing");
+		assert_eq!(host.end_frame().placed, 0, "and it belongs to one frame");
+		let shown = line.to_string();
+		assert!(shown.contains("placed    1"), "the line reads: {shown}");
+		unsafe { release(object) };
+	}
+
+	#[test]
+	fn an_empty_ledger_costs_nothing_and_claims_nothing() {
+		let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		drop(device::placements::take_pending());
+		let adoption = host.adopt();
+		assert_eq!(adoption, Adoption::default(), "a frame with no placements adopts nothing");
+		assert!(!adoption.rescanned);
+	}
 
 	#[test]
 	fn a_write_into_a_resource_sampled_in_place_is_traffic_we_never_copied() {

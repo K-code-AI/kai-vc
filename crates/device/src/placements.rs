@@ -39,6 +39,20 @@ pub struct Placement {
     pub layout: u32,
 }
 
+/// How many events the ledger holds for a reader that has not come back for them. Four thousand is a frame's
+/// worth of resource creation with room to spare; the point of a bound is not to tune it but to make the failure
+/// finite — a layer that buffers events for a host that never drains them is a layer that grows without end.
+const MAX_PENDING: usize = 4096;
+
+/// What a reader takes from the ledger: the events since it last asked, and whether any were dropped.
+#[derive(Clone, Debug, Default)]
+pub struct Batch {
+    pub events: Vec<(Change, Placement)>,
+    /// Events were discarded because nobody drained them. A reader that sees this must reconcile against
+    /// [`live`] rather than trust `events`, because the missing ones could have been anything.
+    pub missed: bool,
+}
+
 /// A change to the index, handed to whoever installed an observer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -62,6 +76,12 @@ pub type Observer = fn(Change, Placement);
 /// thread's change as well, which is normal in a multithreaded title and beats a frozen one.
 struct Ledger {
     live: BTreeMap<u64, Placement>,
+    /// Events waiting for a reader — see [`take_pending`]. A queue rather than a counter, because a placement the
+    /// host never heard about is a resource the card cannot sample and no log can recover afterwards.
+    pending: std::collections::VecDeque<(Change, Placement)>,
+    /// Set once `pending` overflowed. Sticky until a reader takes it, so a single dropped event cannot be missed
+    /// because it happened to be followed by a thousand kept ones.
+    missed: bool,
     observers: Vec<Observer>,
     /// Placements that landed on an address already in use. Not an error — a title recycling an address after
     /// releasing is normal — but a title that does it without releasing first is overwriting a live resource,
@@ -71,7 +91,13 @@ struct Ledger {
 
 impl Ledger {
     fn new() -> Self {
-        Self { live: BTreeMap::new(), observers: Vec::new(), collisions: AtomicU64::new(0) }
+        Self {
+            live: BTreeMap::new(),
+            pending: std::collections::VecDeque::new(),
+            missed: false,
+            observers: Vec::new(),
+            collisions: AtomicU64::new(0),
+        }
     }
 }
 
@@ -89,6 +115,7 @@ pub(crate) fn record(placement: Placement) -> Option<Placement> {
         if previous.is_some() {
             guard.collisions.fetch_add(1, Ordering::Relaxed);
         }
+        queue(&mut guard, Change::Placed, placement);
         (previous, guard.observers.clone())
     };
     for observe in observers {
@@ -102,6 +129,9 @@ pub(crate) fn record(placement: Placement) -> Option<Placement> {
 pub(crate) fn withdraw(address: u64) -> Option<Placement> {
     let (gone, observers) = {
         let mut guard = ledger().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(p) = guard.live.get(&address).copied() {
+            queue(&mut guard, Change::Released, p);
+        }
         (guard.live.remove(&address), guard.observers.clone())
     };
     if let Some(placement) = gone {
@@ -110,6 +140,24 @@ pub(crate) fn withdraw(address: u64) -> Option<Placement> {
         }
     }
     gone
+}
+
+/// Put an event on the queue, oldest-first, and mark the batch as lossy if there was nowhere to put it.
+fn queue(guard: &mut Ledger, change: Change, placement: Placement) {
+    if guard.pending.len() >= MAX_PENDING {
+        guard.pending.pop_front();
+        guard.missed = true;
+    }
+    guard.pending.push_back((change, placement));
+}
+
+/// Take the events since the last call. The reader — today the host, once per frame — is what bounds the queue;
+/// see [`Batch::missed`] for what a reader must do when it finds events were dropped.
+pub fn take_pending() -> Batch {
+    let mut guard = ledger().lock().unwrap_or_else(|p| p.into_inner());
+    let missed = guard.missed;
+    guard.missed = false;
+    Batch { events: guard.pending.drain(..).collect(), missed }
 }
 
 /// The placement covering `address`, exactly — the address the title used, not any address inside it.
