@@ -166,6 +166,30 @@ Two related facts from the same reading, both of which constrain work that has n
   title turns out to insist on a swizzled one, which is a first-launch question. A size that is too small
   is silent corruption either way, which is why the rule is quoted from a probe rather than written down.
 
+### What the title links against, checked rather than assumed
+
+`foundation/stage/bindings.txt` is the title's import table (1153 lines, `dll<TAB>function`;
+`all-bindings.txt` is identical). Against the DLLs staged for our layer, with the exports read back out of
+the built binaries by `objdump -p` rather than from the source:
+
+All seven DLLs the layer stages are imported by name and fully satisfied — **39 imports, 39 exports, none
+missing**: `AcpHal.dll` 9, `chad.dll` 5, `XCRDAPI.dll` 1, `d3d12_xs.dll` 4, `xapu.dll` 5, `xg_xs.dll` 2,
+`xmem.dll` 13. `xg_xs.dll` is exactly two names, `XGSuggestSwizzleMode` and `XGCreateTextureComputer`, and
+both are exported: a title that imports a name we never wrote would fail at load, before a single frame, and
+this is the ten-second check that catches it.
+
+So the loader will resolve our DLLs. Two facts in the same table are worth carrying forward, because they
+are the kind that costs a launch day:
+
+- **Four console-flavoured imports are not ours to provide in stage**: `GameInput.dll!#1`,
+  `XAudio2_9.dll!#1`, `d3d12.dll!#101` and `d3d12.dll!D3D12SerializeRootSignature`, `dxgi.dll!CreateDXGIFactory`.
+  Someone provides them today (the reference runs the title); deciding *who* — Wine, DXVK, or a stub of ours —
+  is an open launch-path question, not a rendering one.
+- **Three of those are ordinal imports** (`#1`, `#101`). An ordinal import cannot be satisfied by a
+  name-only export: the export table needs the ordinal. Our crates export by name with ordinal base 1, which
+  is fine for the 39 name imports above and would silently fail for these. Any DLL we take over that is
+  imported by ordinal needs `.def`-style ordinal exports, decided before the first launch and not during it.
+
 ### Audited against the implementation that runs this title: two agreements, one divergence
 
 Every slot we answer was compared with what the working layer answers. Not to copy it — to know, before a

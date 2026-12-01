@@ -761,14 +761,36 @@ a tiling we cannot read would be paying twice.
 - The scatter measurement is a full permutation, harsher than real sampling, which has screen-space
   coherence. A real title sits between 2.4× and 16×, so **locality has to be estimated per resource
   kind from real traffic**, not assumed.
-- Reference frame, busy window at 11.9 fps median: `preparing` 62.3 ms - copies 35.6 and textures 4.7
-  **inside** it - copying back 20.3, on the card 22.8, which overlaps. Host work is preparing plus
-  copying back: **82.4 ms, which is 12.1 fps, and the log says 11.9.** Deleting the copies leaves
-  **about 42.8 fps**, once inbound was measured at **14.3 GB/s** rather than assumed at 0.04 — the low
-  end of the range this used to quote was the copy path's BAR limit and not the machine's — so the bar is
-  within reach without rewriting the rest of `preparing`. The line this replaces -
-  "deleting every copy reaches 19–20 fps; 30 fps needs `preparing` as well" - came from adding nested
-  categories twice, and is withdrawn.
+- Reference frame, **a distribution now, not one window**. The reference layer writes a per-frame line
+  (`fps, ms/frame (N preparing: copies A ms B MB, textures C ms D MB; E on the GPU; F copying back G MB)`)
+  and the title's own play logs are on this machine, under
+  `C:\users\kaida\AppData\Local\victory\logs\` (Linux: `/Data/Scarlet/prefix/drive_c/…`) — the two
+  richest are `victory-nvidia-play-20261129-220932-352.log` and `…-20261130-123338-352.log`, 716 parsed
+  frames, each log naming driver 620.73.0 in its own header, so these are post-2026-11-29 baselines:
+
+  | | p10 | median | p90 |
+  |---|---|---|---|
+  | fps | 10.9 | **13.9** | 18.5 |
+  | ms/frame | 54.0 | 71.8 | 91.6 |
+  | preparing | 35.2 | 52.1 | 65.6 |
+  | copies out | 15.3 | 26.6 | 39.0 |
+  | on the card | 0.5 | **3.4** | 7.7 |
+  | copying back | 11.7 | 18.8 | 23.2 |
+
+  **The named parts sum to `preparing` per line** (mean difference 1.6 ms over 716 lines), so copies are
+  *inside* it and not additional to it — which is the arithmetic error this section used to make. Deleting
+  every copy leaves a median **25.2 ms frame, about 40 fps**, and **87% of logged frames would clear 30
+  fps** (the p90 frame lands at 28). What is left outside copies is a median **19.3 ms** of title and
+  present work, which our own translation must not add to. The bar is a **copy-deletion** problem, not a
+  `preparing` problem. The line this replaces — "deleting every copy reaches 19–20 fps; 30 fps needs
+  `preparing` as well" — came from adding nested categories twice, and stays withdrawn; the single busy
+  window quoted before this (11.9 fps, 22.8 ms on the card) is the tail of the distribution, not its shape.
+- **One caveat on that distribution, and it matters for acceptance.** Those runs had DLSS quality
+  upscaling on (`VICTORY_DLSS=1`, frame generation off), so "3.4 ms on the card" is a card rendering below
+  display resolution. Acceptance is 30 fps *as rendered, not frame-generated*, with Series S visual parity:
+  upscaling is not generation, but the card headroom in the table above is not available at full internal
+  resolution, and nothing here says what it costs. The copy arithmetic stands either way — copies do not
+  get smaller by rendering fewer pixels.
 
 ## Open
 
