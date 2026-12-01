@@ -43,7 +43,58 @@ rather than from a guess. They are what `crates/xmem` is built to answer.
   A bind names a *view*, and views start wherever the title's allocator put them - `base + 0x1000`, a
   tile inside an atlas, an element offset - so the normal case marked nothing, and an entry nothing
   ever bound is the one input that guarantees `PoolDirect` with an infinite payback. Binding now
-  walks the page table as writes do, and covers every resource a range spans.
+  walks the page table as writes do, and covers every resource a range spans.### The two front doors of unified memory, and what comes in through them
+
+Two slots in the device table are where the console's memory model actually enters the layer, and they
+are not the same door. Both were read out of the reference's own table, so the slot numbers and offsets
+are its numbers, which match ours.
+
+**Slot 133, offset 0x428 — `CreateResourceAtAddress`.**
+
+```c
+HRESULT CreateResourceAtAddress(this, uint64_t address, const RESOURCE_DESC *desc,
+                                uint32_t layout, const void *clear,
+                                REFIID iid, void **out);
+```
+
+The title names an address it already owns and asks for a resource whose storage *is* that memory. The
+reference does exactly that — `hand_out_at(desc, Backing::Address(address))` — and its comment is the
+whole idea: *"GPU addresses are CPU addresses, so the resource is a view of that memory."* It validates
+a null description and a zero address as bad arguments, hands out a default heap of kind 1 with no CPU
+pages and no pool, and logs the address, dimension, width and layout.
+
+For us this is not a view of arbitrary memory but a view of **the pool**, at the address the pool gave
+the title, which is what makes it worth doing properly rather than refusing: `spike/host-sample.c`
+showed a fragment shader sampling host-imported memory gets the right texels, and that a CPU rewrite
+with nothing flushed in between is visible on the next submit. Both doors below can be served by an
+imported image, in place.
+
+**Slots 70 and 71, offsets 0x230 and 0x238 — `CreatePlacedSRV`, `CreatePlacedUAV`.**
+
+The bigger door, and easy to miss because it never mentions a resource. The title streams a texture into
+its own memory and then asks for a *view* at that address with a description, **without ever creating a
+resource object** — the reference's own comment: *"Textures the title placed in its own memory and views
+without a resource object (device 0x230, the title's streamed and interface textures), by address and
+description: a resource at that address, made the first time a draw reads one."*
+
+Two consequences worth designing around:
+
+- **The resource is lazy.** The reference keeps `PLACED_TEXTURES`, a map keyed by `(address, description)`
+  — the description as fourteen `u32`s — and materialises the resource only when a draw first reads it.
+  A title that streams textures and never draws them costs nothing, and one that re-uses an address with
+  a different description gets a different entry. Keying on the address alone would be wrong.
+- **The description is the only metadata.** There is no object to ask, so the layer must interpret the
+  description — dimension, width, height, depth, mip count, format, layout — and the layout field is what
+  decides whether a linear image over host memory is even legal for that format. Block-compressed formats
+  with linear tiling are the case to find early, because they are the case where "sample it in place" may
+  have to fall back to a copy, and the per-kind table should say so per kind rather than discover it in
+  the first play session.
+
+The signature of `CreatePlacedSRV` is deliberately not written here: it was not read off the reference
+before this was, and a guessed parameter list in a document is worse than none. Read
+`descriptor::create_placed_srv` when the descriptor layer is built.
+
+
 ### Two build directions, and the command that means each
 
 The workspace holds crates for both sides of the layer, and **`cargo xwin build --workspace` fails** —
