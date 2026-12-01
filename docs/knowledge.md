@@ -148,11 +148,14 @@ Two related facts from the same reading, both of which constrain work that has n
   `R8_UNORM` at 61, where DXGI has them at 51 and 52. Any bytes-per-block table written from memory of
   DXGI would be wrong in a direction that shows up as memory corruption, not as an error. Derive the table
   or refuse; do not recall it.
-- **Computing a resource's footprint means implementing the console's tiled swizzle layouts**, which is what
-  the reference's `texture` module actually is (dimensions, swizzle, planes, per-level regions). That is
-  why `GetResourceAllocationInfo` is still refused: until the footprint is derived for the formats this
-  title uses, a size that is too small is silent corruption, and a refusal is the only safe answer.
-  `crates/xg` answers the *mode* question; the size question needs the layout table.
+- **Computing a resource's footprint in the console's tiled swizzle layouts means implementing those
+  layouts**, which is what the reference's `texture` module actually is (dimensions, swizzle, planes,
+  per-level regions). It is *not* needed for the answer this layer intends to give: a `LINEAR` footprint is
+  two lines of arithmetic and the driver is the authority on it, so `xg::linear_footprint` and
+  `xg::linear_chain` answer `GetResourceAllocationInfo` for anything placed in a linear layout — measured
+  against the driver in `spike/linear-footprint.c`, not recalled. The layout table is only needed if the
+  title turns out to insist on a swizzled one, which is a first-launch question. A size that is too small
+  is silent corruption either way, which is why the rule is quoted from a probe rather than written down.
 
 ### Audited against the implementation that runs this title: two agreements, one divergence
 

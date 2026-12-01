@@ -34,7 +34,7 @@ GB against 11.2 GB free on our card while playing: a 0.5 GB headwind. The copies
 | `VK_EXT_external_memory_host` | present; `SAMPLED` linear image over a host allocation creatable and importable |
 | Memory types | #0 12,227 MB device-local · #1 96,454 MB system · #2 246 MB device-local and visible-coherent · **#3 system visible-coherent-cached** — where anything the CPU touches belongs |
 | Optimal tiling over host memory | **refused**: optimal asks for types `0x3`, host allocations offer `0xc` |
-| Linear tiling over host memory | accepted, `rowPitch` exactly `width × 4` — no padding at 1024, 2048 or 4096 |
+| Linear tiling over host memory | accepted, **one mip level only**; `rowPitch = align32(blocks × blockBytes)`, `size = rowPitch × blockRows` — see “What a linear image costs” |
 | Huge pages | anonymous + `madvise(MADV_HUGEPAGE)` gives 2 MB pages with no privileges; `shmem_enabled` is `never`, so a shared memfd does not; `MAP_HUGETLB` needs `vm.nr_hugepages` reserved, and shared huge pages need `memfd_create(MFD_HUGETLB)` |
 | `userfaultfd` | refused unprivileged (`vm.unprivileged_userfaultfd = 0`); allowed for a holder of **`CAP_SYS_PTRACE`** — take the capability, leave the sysctl hardened |
 | Also present | `VK_EXT_map_memory_placed`, `VK_EXT_pageable_device_local_memory`, `VK_EXT_memory_budget`, `VK_EXT_memory_priority`, buffer device address, descriptor indexing |
@@ -697,6 +697,42 @@ What they establish, because it bounds the problem:
   except the compiler.
 
 Anyone re-deriving the per-kind table needs one fresh play session; nothing on disk can substitute.
+
+
+### What a linear image costs, measured, and why it gets exactly one mip
+
+`GetResourceAllocationInfo` is a slot the layer refuses, and refusing it is not neutral: the title calls it to
+decide how big to make an allocation. The refusal was honest — answering needs a footprint rule, and a rule
+recalled from how tiled console layouts work would be wrong in a way only a corrupted texture reveals. But a
+`LINEAR` footprint is something the **driver can be asked about directly**: `spike/linear-footprint.c` created
+ten formats across ten shapes and read `vkGetImageMemoryRequirements` and `vkGetImageSubresourceLayout` without
+binding anything. Two lines, and every measurement matched them:
+
+```
+rowPitch = align32( ceil(width / blockW) * blockBytes )
+size     = rowPitch * ceil(height / blockH)
+```
+
+Rows count **blocks**, not texels — skipping that is a 16x error on the pitch of every BC texture — and the row
+is then padded to 32 bytes, which is what 129 texels of `rgba8` showed (516 → 544) and what a power-of-two
+width hides. The pad is a *minimum* as well as a rounding: a 1x1 image of anything, `r8` or BC3, costs 32
+bytes. That is the tail of a mip chain, a few hundred bytes a `width × height × bpp` estimate does not predict.
+`xg::linear_footprint` and `xg::linear_chain` carry the rule, with the measured numbers as their test vectors
+rather than recomputed expectations.
+
+**A `LINEAR` image may have exactly one mip level.** `mipLevels = 2` is `VK_ERROR_FORMAT_NOT_SUPPORTED` for
+every format tried, under initial layouts `GENERAL`, `UNDEFINED` and `SHADER_READ_ONLY_OPTIMAL` alike, so it is
+the mip count and not the state we asked for; the control that makes the finding mean something is that the
+same call with `OPTIMAL` tiling accepts seven levels. Two consequences, both already designed around. A chain
+is **several images at successive offsets** in one import — which is what `linear_chain` lays out, and what
+makes the pool's one-import-many-resources shape not a flourish but a requirement. And a mip-chained texture
+filtered across levels is not a host-memory texture at all: it is the scattered, hot, cache-worthy access the
+residency rule already sends to VRAM, which is a kinder way to say the driver decided it for us.
+
+The layer answers with the linear sum, smaller than the driver's own tiled answer for the same texture (21504
+against 23552 for a 64x64 `rgba8` chain). Deliberate: we are describing memory the CPU can walk, and paying for
+a tiling we cannot read would be paying twice.
+
 
 ## Limits, stated honestly
 

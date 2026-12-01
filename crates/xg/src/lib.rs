@@ -255,6 +255,114 @@ pub fn name(v: Sampleability) -> String {
     }
 }
 
+/// How much room one `LINEAR` level takes, and where its rows begin.
+///
+/// This is what `GetResourceAllocationInfo` has to answer with, and the numbers come from the driver rather
+/// than from a rule remembered about console layouts: `spike/linear-footprint.c` asked for ten formats across
+/// six shapes and every answer matched the two lines below. Getting this wrong is not a wrong number in a
+/// log — it is the last row of a texture landing inside the next resource.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// Bytes of the level, from its first row to the end of its last one.
+    pub size: usize,
+    /// Stride between rows. The CPU walks imported memory by this number, so it is reported and not assumed.
+    pub pitch: usize,
+}
+
+/// What a `LINEAR` row is padded to, and what the driver wants a level's start aligned to. Measured: every
+/// format from one byte to sixteen, and every block format, reported `alignment 32`, and a width of 129
+/// texels of `rgba8` came back with a pitch of 544 — 516 rounded up to the next 32.
+///
+/// It is a *minimum* row size as well as a rounding: a 1x1 image of anything, `r8` or BC3, costs 32 bytes.
+/// That is what makes the tail of a mip chain cost 32 bytes per level instead of 1, and a chain of twelve
+/// levels carries a few hundred bytes of tail that a `width x height x bpp` estimate would not predict.
+pub const LINEAR_ALIGN: usize = 32;
+
+/// The most mip levels a `LINEAR` image may have on this driver.
+///
+/// Not a tuning knob: `mipLevels = 2` is `VK_ERROR_FORMAT_NOT_SUPPORTED` for every format tried, with the
+/// initial layout `GENERAL`, `UNDEFINED` and `SHADER_READ_ONLY_OPTIMAL` alike, so it is the mip count and
+/// not the state we asked for. A tiled (`OPTIMAL`) chain of seven levels is accepted in the same call, which
+/// is the control that makes the finding mean something. The consequence is in [`linear_chain`]: a mip chain
+/// is several images at successive offsets, not one image with several levels.
+pub const MAX_LINEAR_MIPS: u32 = 1;
+
+/// The footprint of one `LINEAR` level of `width` by `height`, for a format whose unit is a
+/// `block_w` x `block_h` block of `block_bytes` bytes — which covers both a texel-sized format (`1, 1, n`)
+/// and a block-compressed one (`4, 4, 8` for BC1, `4, 4, 16` for BC3 and friends).
+///
+/// Two lines, and both of them are the measured rule: rows count *blocks*, not texels, and the row is then
+/// padded to [`LINEAR_ALIGN`]. Skipping the block step is a 16x error on the pitch of every BC texture, and
+/// skipping the pad is a smaller error that only shows up on widths nobody tests at — 127 and 129 are in the
+/// spike for exactly that reason.
+///
+/// Arithmetic saturates rather than wrapping: a level too large for the address space ends up at
+/// `usize::MAX`, which the pool's bounds check refuses, instead of becoming a small size that fits anywhere.
+pub fn linear_footprint(
+    block_bytes: u32,
+    block_w: u32,
+    block_h: u32,
+    width: u32,
+    height: u32,
+) -> Footprint {
+    let blocks_across = (width as usize).saturating_add(block_w as usize - 1) / block_w as usize;
+    let rows = (height as usize).saturating_add(block_h as usize - 1) / block_h as usize;
+    let unpadded = blocks_across.saturating_mul(block_bytes as usize);
+    let pitch = unpadded.next_multiple_of(LINEAR_ALIGN);
+    Footprint { size: pitch.saturating_mul(rows), pitch }
+}
+
+/// One `LINEAR` image per mip level, at successive offsets, which is how a chain is laid out given
+/// [`MAX_LINEAR_MIPS`]. The offsets are what the layer binds its per-level images at; the total is what
+/// `GetResourceAllocationInfo` answers with, so the title and we agree on the size of the thing without
+/// either of us having to know the driver's tiled geometry.
+///
+/// The driver's own answer for a seven-level `OPTIMAL` chain of the same texture is larger than this sum —
+/// 23552 against 21504 for a 64x64 `rgba8` — and that difference is deliberate: we are describing memory the
+/// CPU can walk, and paying for a tiling we cannot read would be paying twice.
+pub fn linear_chain(
+    block_bytes: u32,
+    block_w: u32,
+    block_h: u32,
+    width: u32,
+    height: u32,
+    mips: u32,
+) -> Vec<(usize, Footprint)> {
+    let mut out = Vec::with_capacity(mips as usize);
+    let mut at = 0usize;
+    for level in 0..mips {
+        let w = (width >> level).max(1);
+        let h = (height >> level).max(1);
+        let fp = linear_footprint(block_bytes, block_w, block_h, w, h);
+        out.push((at, fp));
+        // Checked, and saturated on overflow: `next_multiple_of` panics on a value already at the top of the
+        // address space, which is exactly where a saturated level leaves it. A chain whose total is
+        // `usize::MAX` is a chain the pool's bounds check refuses, and it has to get there by arithmetic
+        // rather than by taking the process down with it.
+        at = at
+            .saturating_add(fp.size)
+            .checked_next_multiple_of(LINEAR_ALIGN)
+            .unwrap_or(usize::MAX);
+    }
+    out
+}
+
+/// The bytes a whole chain occupies, which is the number to hand back for a resource.
+pub fn linear_chain_size(
+    block_bytes: u32,
+    block_w: u32,
+    block_h: u32,
+    width: u32,
+    height: u32,
+    mips: u32,
+) -> usize {
+    let chain = linear_chain(block_bytes, block_w, block_h, width, height, mips);
+    let Some((at, fp)) = chain.last() else {
+        return 0;
+    };
+    at.saturating_add(fp.size)
+}
+
 /// Said once per distinct answer, so the ordinary log tells us whether the title took it.
 static SAID: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
 
@@ -348,6 +456,66 @@ pub unsafe extern "win64" fn XGCreateTextureComputer(
     }
     E_NOTIMPL
 }
+
+    // Every number below is `spike/linear-footprint.c`'s answer on this driver, quoted rather than
+    // recomputed: the point is that the rule in this file and the driver agree, and a rule tested against
+    // itself proves nothing.
+    #[test]
+    fn a_linear_row_is_padded_to_thirty_two_bytes() {
+        // 127 texels of r8: 127 bytes, padded to 128, times 127 rows.
+        assert_eq!(linear_footprint(1, 1, 1, 127, 127), Footprint { size: 16256, pitch: 128 });
+        // 129 texels of rgba8 measured pitch 544 — 516 rounded up — and 544 * 65 for the size.
+        assert_eq!(linear_footprint(4, 1, 1, 129, 65), Footprint { size: 35360, pitch: 544 });
+        // A power-of-two width needs no padding, so the pitch is the width: the case that hides a missing
+        // pad, and the reason the two rows above exist.
+        assert_eq!(linear_footprint(4, 1, 1, 256, 256), Footprint { size: 262144, pitch: 1024 });
+        assert_eq!(linear_footprint(4, 1, 1, 1920, 1080), Footprint { size: 8294400, pitch: 7680 });
+    }
+
+    #[test]
+    fn a_block_compressed_row_counts_blocks_and_not_texels() {
+        // BC1 at 127x127: 32 blocks across at 8 bytes is 256 either way, so the pitch alone does not
+        // distinguish the rules; the size does, because the rows are blocks too.
+        assert_eq!(linear_footprint(8, 4, 4, 127, 127), Footprint { size: 8192, pitch: 256 });
+        // 129 across is 33 blocks = 264 bytes, padded to 288, and 17 block rows: the row that a
+        // texel-arithmetic rule gets wrong by sixteen times.
+        assert_eq!(linear_footprint(8, 4, 4, 129, 65), Footprint { size: 4896, pitch: 288 });
+        assert_eq!(linear_footprint(16, 4, 4, 129, 65), Footprint { size: 9248, pitch: 544 });
+        // The smallest BC texture is one whole block — and that block still pays a full padded row, because
+        // the 32-byte minimum is measured, not inferred: 1x1 and 4x4 came back `size 32` for BC1 and BC3
+        // alike. The first version of this line asserted 16 from what a block *is*, which is how an
+        // unmeasured case in a test turns into a wrong rule that looks verified.
+        assert_eq!(linear_footprint(16, 4, 4, 1, 1), Footprint { size: 32, pitch: 32 });
+        assert_eq!(linear_footprint(8, 4, 4, 4, 4), Footprint { size: 32, pitch: 32 });
+        // Four blocks across at sixteen bytes is 64, already aligned, over four block rows.
+        assert_eq!(linear_footprint(16, 4, 4, 16, 16), Footprint { size: 256, pitch: 64 });
+    }
+
+    #[test]
+    fn a_chain_is_one_level_after_another_and_ends_on_its_own_size() {
+        let chain = linear_chain(4, 1, 1, 64, 64, 3);
+        assert_eq!(
+            chain,
+            vec![
+                (0, Footprint { size: 16384, pitch: 256 }),
+                (16384, Footprint { size: 4096, pitch: 128 }),
+                (20480, Footprint { size: 1024, pitch: 64 }),
+            ]
+        );
+        assert_eq!(linear_chain_size(4, 1, 1, 64, 64, 3), 21504);
+        // A chain of one is the level itself, and a chain of none is no memory at all rather than a panic.
+        assert_eq!(linear_chain_size(4, 1, 1, 64, 64, 1), 16384);
+        assert_eq!(linear_chain_size(4, 1, 1, 64, 64, 0), 0);
+    }
+
+    #[test]
+    fn an_absurd_size_saturates_instead_of_becoming_small() {
+        // The failure this guards is the quiet one: a width and height whose product wraps would look like a
+        // small texture, and the pool would happily place it.
+        let fp = linear_footprint(16, 1, 1, u32::MAX, u32::MAX);
+        assert_eq!(fp.size, usize::MAX);
+        assert_eq!(linear_chain_size(16, 1, 1, u32::MAX, u32::MAX, 4), usize::MAX);
+    }
 
 #[cfg(test)]
 mod tests {
