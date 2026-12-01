@@ -3,7 +3,7 @@
 //! ```text
 //! PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
 //!     --target x86_64-pc-windows-msvc -p xapu --features dll --lib --examples
-//! WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
+//! WINEPREFIX=/Data/Scarlet/kai-vc/.wine-probe wine \
 //!     target/x86_64-pc-windows-msvc/release/examples/xapu_probe.exe
 //! ```
 //!

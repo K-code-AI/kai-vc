@@ -17,7 +17,7 @@
  *   ( for i in $(seq 60); do printf '%s %s\n' "$(date +%s)" \
  *       "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)"; sleep 0.5; done \
  *     > /tmp/vram.log ) &
- *   WINEPREFIX=/Data/Scarlet/foundation/.wine-probe WINEDEBUG=-all wine /tmp/host-audit.exe
+ *   WINEPREFIX=/Data/Scarlet/kai-vc/.wine-probe WINEDEBUG=-all wine /tmp/host-audit.exe
  */
 
 

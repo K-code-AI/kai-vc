@@ -3,7 +3,7 @@
  *
  *   mkdir -p /tmp/vkhdr && cp -r /usr/include/vulkan /usr/include/vk_video /tmp/vkhdr/
  *   x86_64-w64-mingw32-gcc -O2 -Wall -I/tmp/vkhdr -o /tmp/host-import.exe spike/host-import.c
- *   WINEPREFIX=/Data/Scarlet/foundation/.wine-probe WINEDEBUG=-all wine /tmp/host-import.exe
+ *   WINEPREFIX=/Data/Scarlet/kai-vc/.wine-probe WINEDEBUG=-all wine /tmp/host-import.exe
  *
  * The headers go in their own directory on purpose. Pointing -I at /usr/include directly makes the
  * Linux stdint.h win over MinGW's, and uintptr_t comes out two different widths in one translation

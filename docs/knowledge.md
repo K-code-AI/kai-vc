@@ -385,7 +385,7 @@ Two conclusions that survive any rewrite:
 ```sh
 PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
     --target x86_64-pc-windows-msvc -p xmem --features dll --lib --examples
-WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
+WINEPREFIX=/Data/Scarlet/kai-vc/.wine-probe wine \
     target/x86_64-pc-windows-msvc/release/examples/xmem_probe.exe
 ```
 
@@ -819,7 +819,7 @@ what changed, not by what exists. Our layer logs this breakdown from the first c
 renders, because the reference line could not answer the last 45 ms without a rebuild.
 ## What the field reports, and what each number prices
 
-Pulled 2026-12-01 into `/Data/Scarlet/inspiration`: `SlaktarnVI`, `VI-BR-PORT`, `forge9`, `klbf-lab` and `El1xr`
+Pulled 2026-12-01 into `/Data/Scarlet/sources`: `SlaktarnVI`, `VI-BR-PORT`, `forge9`, `klbf-lab` and `El1xr`
 joined the set already there, and the existing repos were fetched. **Every number below is someone's README number
 — self-reported, one machine each, never reproduced here.** They are recorded because they price decisions, not
 because they say anything about this layer's performance.
