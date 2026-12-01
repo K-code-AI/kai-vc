@@ -239,5 +239,16 @@ Two things the table makes sharp rather than debatable:
 3. **The host layer above pool + gpu + watch**: answering the title's calls without reproducing
    `preparing`, and a per-frame attribution line in the ordinary log from the first commit that
    renders.
-4. **VRAM as a cache under pressure**: 12 GB of card against an 11.7 GB working set, with eviction
+4. **A VRAM mapping that lies.** On another line's NVIDIA card, driver 615 with resizable BAR, a dma-buf
+   mapping of VRAM showed the *wrong pages* past the first physically contiguous run — ~1.4 MiB into a
+   16 MiB allocation — while `vkMapMemory`'s mapping was correct. System RAM was unaffected, which is
+   why our host-pointer pools should be safe from it and a VRAM cache is not. Whether driver 620 still
+   does this decides how much of the cache can be mapped at all; it needs a card allocation, so it waits
+   with item 1.
+5. **Pipeline cost, which nothing here has measured yet.** On an RTX 4070 this title's pipelines take a
+   median of 0.4 s and a p90 of 10 s across roughly 94,000 of them, and some 600 recompile in every
+   process whatever the cache holds. A 30 fps target with that ahead of it needs a policy — a wait
+   budget per frame, unready draws dropped rather than stalled on — settled before the first frame is
+   timed, or the timing measures compilation.
+6. **VRAM as a cache under pressure**: 12 GB of card against an 11.7 GB working set, with eviction
    that does not thrash the copies the model just argued for.

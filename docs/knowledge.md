@@ -164,6 +164,66 @@ Two conclusions that survive any rewrite:
   commit as used — so in a long run nothing reads as available — and it asked **0 times in
   27 minutes**. It asks at boot and near a crash. Do not build a scheme on it.
 
+## What the NVIDIA unified-memory layer measured, on a card that is not ours
+
+`/Data/Scarlet/sources/VIctory-xmem-nvidia`. The same title, the same idea, on NVIDIA's closed driver —
+so the only line that has had to solve our driver problem rather than work around it with Mesa. **Their
+card, not ours: RTX 4070 on drivers 580 and 615, against our 5070 on 620.73.04.** Every number below is
+theirs and is a thing to re-measure here, not a fact about this machine.
+
+**Their route is not ours, and the difference is the useful part.** They put a Vulkan layer between
+vkd3d-proton and the driver: pools are `VkDeviceMemory` exported as dma-buf, mapped whole — **NVIDIA
+maps a dma-buf only at offset 0** — and moved to the title's address with `mremap`; the card's view is
+kept by binding 64 KiB pages into a *sparse* buffer made for `OpenExistingHeapFromAddress1`, with binds
+going out on the layer's own queue and vkd3d waiting on a timeline semaphore. We import host RAM
+straight through `VK_EXT_external_memory_host` and need none of that. **Everything we intend to put in
+VRAM lands on the machinery they had to build.**
+
+- **Sparse buffers advertise only device-local memory as bindable, and the driver binds system RAM into
+  them anyway**, with the card reading and writing it. They rely on it. Undocumented behaviour on a
+  closed driver is a liability; we should not take it on before the documented route is exhausted.
+- **A bind costs ~25–40 µs, and contiguous pages go in one bind.** Against our re-arm cost of ~25 ns per
+  huge page, binding is not the cost — *the number of binds* is.
+- **Resizable BAR, driver 615: a dma-buf mapping of VRAM shows the wrong pages past the first physically
+  contiguous run** (~1.4 MiB into a 16 MiB allocation). `vkMapMemory`'s mapping is right, and a piece
+  moved out of it stays right only while that mapping stands, so they keep a handle per place at ~2.7 ms
+  each. **RAM is unaffected** — which is precisely why our host-pointer pools should be safe from this
+  and our VRAM cache is not. Nothing here has been checked on 620, and nothing of ours should trust a
+  VRAM mapping until it has.
+- Their cached mapping reads at 18 GB/s and the BAR writes at 8 GB/s. Same shape as our type #3 against
+  the BAR, different numbers.
+- **NVIDIA's descriptor heaps hold 2^20 descriptors** (`maxResourceHeapSize` 32 MiB of 32-byte ones):
+  1,041,451 views, not 2^21. Anything sizing a view heap from the console's number overruns it.
+- **Under Wine, winevulkan strips the host-allocation handle type** off the buffer vkd3d-proton makes for
+  `OpenExistingHeapFromAddress1`, which is why their layer makes every buffer ≥1 GiB sparse. Our whole
+  design depends on that handle type surviving, because the host-pointer import *is* our route. That is
+  a concrete, testable reason the placement question — native loader or Wine — is a decision rather than
+  a preference.
+- Ubuntu 24.04's Vulkan loader 1.3.275 hands a layer no `vkMapMemory2`; Wine called the null pointer.
+
+**12 GB is our ceiling too, and this is the warning.** With ray tracing on, minutes into the world the
+card holds 3 GB of title memory, 4.5 GB of textures, 1.9 GB of BVH and the desktop's share; the driver
+then migrates memory out to RAM and **the card waits ~200 ms a frame — 4 to 5 fps.** Leaving the card
+*less* title memory is worse: 854 MB resident, ~300 ms a frame. With RT off, 16–21 fps for as long as
+measured. Read with our own numbers, the lesson is that driver-side oversubscription is a cliff rather
+than a slope, so our cache has to decide what stays resident instead of leaving it to migration.
+
+**Pipelines, which this project had not costed at all.** NVIDIA compiles far slower than RADV: **median
+0.4 s, p90 10 s**, across roughly **94,000** pipelines for this title — warming takes hours the first
+time. vkd3d-proton was discarding the driver's cache data when building from a blob, so anything the
+driver recompiled was recompiled every run; keeping it brings graphics pipelines to ~20 ms from their
+blobs. About **600 compute pipelines (1–18 s each, ~2,200 s together) recompile in every process**, from
+no setting of the driver's choosing. Their mitigations are worth taking wholesale: a per-frame budget on
+waiting (100 ms across a frame's dispatches, 50 ms across its draws, against AMD's 8 s and 500 ms),
+never letting a slow pipeline take the last three workers, and **dropping from the frame any draw or
+dispatch whose pipeline is not ready** — a visible artefact, chosen deliberately over a stall.
+
+Their in-game tally, for scale: 3,053 MB of title memory in VRAM and 8,986 MB in RAM, 30 pools shown at
+~50,000 places, 247,000 pages bound in 840 calls (0.9 s, most of it the first flush), and 3.7 % of
+submissions finding binds not yet done and waiting for them. Frame times were *not* measured, because
+pipelines made at first use dominate them — which is why the pipeline numbers above are the ones to
+read first.
+
 ## The title image
 
 - **It is AMD code.** It executes SSE4a (`c4 e2 79`), which this Intel CPU cannot. Any layer
