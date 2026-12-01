@@ -38,6 +38,7 @@
 //! Nothing here may panic: the caller is Windows, and a panic that cannot unwind through it aborts the
 //! title's process. Unmapped slots do not even read their arguments — see [`missing`].
 
+pub mod allocator;
 pub mod fence;
 pub mod heap;
 pub mod queue;
@@ -546,6 +547,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
     f[8] = queue::create_command_queue as *const ();
+    f[9] = allocator::create_command_allocator as *const ();
     f[14] = heap::create_descriptor_heap as *const ();
     f[36] = fence::create_fence as *const ();
     f[37] = device_removed_reason as *const ();
