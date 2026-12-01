@@ -9,7 +9,8 @@ members = ["crates/pool", "crates/gpu", "crates/watch", "crates/resident", "crat
   "crates/com",
   "crates/device",
   "crates/chad",
-  "crates/acphal"]
+  "crates/acphal",
+  "crates/xapu"]
 
 [workspace.package]
 version = "0.1.0"

@@ -187,6 +187,24 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
 
+## Streamed audio is Opus, and it can be decoded here, offline
+
+The title's audio arrives compressed and the coprocessor decodes it, so the question was whether to ship
+silence or ship a codec. **`opus-pure` 0.2.4 — a pure-Rust Opus decoder, BSD-3-Clause — is already in this
+machine's offline registry**, so a real decode costs nothing we do not already have: no C toolchain, no
+vendoring, no network, and it cross-compiles to the Windows target unchanged. Reverb returning dry is a
+loss; a silent game is a different product.
+
+Two facts about Opus packets, both found by running them rather than by reasoning, that matter to anyone
+testing a decode path without an encoder:
+
+- **An all-zero packet is valid.** It is a 10 ms block of silence, and a correct decoder accepts it and
+  returns 480 frames. That makes it the free end-to-end test: bytes in, samples out, counts that match.
+- **Some garbage is also accepted.** A sentence of ASCII presents a TOC byte the decoder is willing to run
+  with and returns frames. `0xFF` bytes are refused under every framing. So "the decoder rejected it" is not
+  a thing to assert about arbitrary junk, and where the decoder *does* accept malformed input the title gets
+  whatever the decoder decided — that is the codec's behaviour, not something this layer overrides.
+
 ## Audio device addresses are a numbering, not a window
 
 `ApuMapVirtualAddress` returns a `u32` for a buffer in ordinary 64-bit host memory. That is not a window

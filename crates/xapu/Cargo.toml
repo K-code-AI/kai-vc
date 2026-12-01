@@ -1,0 +1,18 @@
+[package]
+name = "xapu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "xapu.dll: the audio decoder's command queue. Opus packets in, PCM out — decoded, not silenced."
+
+[features]
+# Off by default; see `crates/xmem`. Turns the five entry points into exports.
+dll = []
+
+[dependencies]
+# A pure-Rust Opus decoder, BSD-3-Clause, already in this machine's offline registry. Not our code, and
+# the reason streamed audio does not have to arrive as silence.
+opus-pure = "0.2.4"
+
+[lib]
+crate-type = ["lib", "cdylib"]
