@@ -7,3 +7,4 @@ description = "The console ID3D12Device: its 160 slots, what each one is called 
 
 [dependencies]
 com = { path = "../com" }
+xg = { path = "../xg" }

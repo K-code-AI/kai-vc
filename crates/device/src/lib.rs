@@ -294,6 +294,78 @@ pub extern "system" fn descriptor_increment(_this: *const Header, kind: u32) -> 
 /// This is not a stub to be proud of: when the card *is* lost, the title's recovery path runs through
 /// here, and answering success past that point hides the reason and keeps the title drawing into a
 /// device that no longer exists. It belongs rewritten the day there is a card-loss path to report.
+/// What `GetResourceAllocationInfo` hands back: how many bytes, and what they must begin on.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllocationInfo {
+    pub size: u64,
+    pub alignment: u64,
+}
+
+/// The console's default resource alignment, and the answer we give to every resource.
+const DEFAULT_ALIGNMENT: u64 = 64 << 10;
+
+/// Slot 25. How big is this resource, and what must it start on.
+///
+/// This is the first slot in the table that answers about memory rather than about the device, and it is
+/// the reason the last two rounds went where they did: the size is `xg::linear_allocation` — the
+/// `LINEAR` footprint rule the driver itself reported in `spike/linear-footprint.c`, applied through
+/// `xg::format_info`, which works because the description's `format` field is a `DXGI_FORMAT`.
+///
+/// The convention comes from the implementation that runs this title today: the struct is returned through
+/// a hidden pointer that arrives **first**, ahead of `this`, and that same pointer is the return value. A
+/// resource we cannot size is not an error code — it is `{ size: u64::MAX, alignment: 0 }`, which is what
+/// D3D12 specifies for an invalid description and what the reference writes; a title that ignores the
+/// answer gets a size it can recognise rather than an `HRESULT` it may not check.
+///
+/// **The alignment answered here constrains the pool, and the constraint runs the direction that breaks at
+/// first launch.** We say 64 KiB, so the title is entitled to place the next resource 64 KiB after the
+/// last. If the pool's registry were built demanding its 2 MiB page granularity of *placements*, the
+/// title's own placements would be refused at creation — a refusal in our code, for a request that was
+/// correct by the number we handed out. The registry takes its granularity as an argument precisely so
+/// this line can set it, and the 2 MiB figure stays where it belongs: the granularity of the *watch*,
+/// which is a cost decision, not an ownership one.
+///
+/// # Safety
+///
+/// `out` must point at room for the struct — it is the caller's return slot, so a caller that invoked the
+/// method asked for it. `descs` must be null, or valid for `count` descriptions.
+pub unsafe extern "system" fn allocation_info(
+    out: *mut AllocationInfo,
+    _this: *const Header,
+    _visible: u32,
+    count: u32,
+    descs: *const xg::ResourceDesc,
+) -> *mut AllocationInfo {
+    // SAFETY: the title passes `count` descriptions, which is the same contract the reference relies on.
+    let list = if descs.is_null() {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let info = place_all(list);
+    // SAFETY: the caller passed room for the struct, since it is the caller's return slot.
+    unsafe { out.write(info) };
+    out
+}
+
+/// Place a batch of resources one after another, each on the alignment we answer with.
+///
+/// A batch is not a sum of sizes: each resource starts on the default alignment, so a 12 800-byte texture
+/// followed by another costs 64 KiB plus 12 800, not 25 600. Getting that wrong makes the second resource
+/// overlap the first in the title's own arithmetic, which is a corrupted texture with no error anywhere.
+fn place_all(descs: &[xg::ResourceDesc]) -> AllocationInfo {
+    let mut total = AllocationInfo { size: 0, alignment: DEFAULT_ALIGNMENT };
+    for desc in descs {
+        let Some(size) = xg::linear_allocation(desc) else {
+            return AllocationInfo { size: u64::MAX, alignment: 0 };
+        };
+        let at = total.size.next_multiple_of(DEFAULT_ALIGNMENT);
+        total.size = at.saturating_add(size.min(u64::MAX as usize) as u64);
+    }
+    total
+}
+
 pub extern "system" fn device_removed_reason(_this: *const Header) -> HResult {
     com::S_OK
 }
@@ -465,6 +537,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[7] = node_count as *const ();
     f[13] = check_feature_support as *const ();
     f[15] = descriptor_increment as *const ();
+    f[25] = allocation_info as *const ();
     f[37] = device_removed_reason as *const ();
     f[69] = debug_filter as *const ();
     f[74] = register_page_pool as *const ();
@@ -553,6 +626,60 @@ pub unsafe fn create(iid: *const Iid, out: *mut *const Header) -> HResult {
 
 #[cfg(test)]
 mod tests {
+    /// A 2D texture description, the way the title would fill one: dimension 3, one mip, RGBA8.
+    fn texture(format: u32, width: u64, height: u32) -> xg::ResourceDesc {
+        xg::ResourceDesc { dimension: 3, format, width, height, mips: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn slot_25_answers_the_measured_linear_size_and_the_default_alignment() {
+        // 262144 is what `spike/linear-footprint.c` reported for a linear rgba8 256x256; the alignment is
+        // the console's default, not the 32-byte pitch alignment, because this answer governs where the
+        // title puts the *next* resource.
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let d = texture(28, 256, 256);
+        let back = unsafe { allocation_info(&mut out, std::ptr::null(), 0, 1, &d) };
+        assert!(std::ptr::eq(back, &out), "the return value is the caller's own slot");
+        assert_eq!(out, AllocationInfo { size: 262144, alignment: 65536 });
+    }
+
+    #[test]
+    fn a_batch_is_placed_on_the_alignment_rather_than_packed_tight() {
+        // r8 at 100x100: rows pad to 128, so 12 800 bytes each. The second one does not start at 12 800 —
+        // it starts at 64 KiB, because that is the alignment we answered with. A tight sum here would put
+        // the two resources on top of each other in the title's arithmetic.
+        let mut out = AllocationInfo { size: 0, alignment: 0 };
+        let both = [texture(61, 100, 100), texture(61, 100, 100)];
+        unsafe { allocation_info(&mut out, std::ptr::null(), 0, 2, both.as_ptr()) };
+        assert_eq!(out.size, 65536 + 12800);
+        assert_eq!(out.alignment, 65536);
+    }
+
+    #[test]
+    fn a_resource_we_cannot_size_is_the_failure_shape_rather_than_an_error_code() {
+        // DXGI_FORMAT 0 (UNKNOWN) has no size. The answer is SIZE_MAX with alignment 0, which is what the
+        // API specifies and what the running reference writes: the title can test the number, and may not
+        // test an HRESULT at all.
+        let mut out = AllocationInfo { size: 7, alignment: 7 };
+        let d = texture(0, 256, 256);
+        unsafe { allocation_info(&mut out, std::ptr::null(), 0, 1, &d) };
+        assert_eq!(out, AllocationInfo { size: u64::MAX, alignment: 0 });
+    }
+
+    #[test]
+    fn an_empty_batch_answers_zero_rather_than_reading_past_the_pointer() {
+        let mut out = AllocationInfo { size: 7, alignment: 7 };
+        let back = unsafe { allocation_info(&mut out, std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert_eq!(out, AllocationInfo { size: 0, alignment: 65536 });
+        assert!(std::ptr::eq(back, &out));
+    }
+
+    #[test]
+    fn slot_25_is_answered_and_no_longer_a_refusal() {
+        assert_eq!(FUNCTIONS.slot(25), allocation_info as *const ());
+        assert_eq!(slot_name(25), "GetResourceAllocationInfo");
+    }
+
     use super::*;
 
     #[test]
