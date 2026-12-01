@@ -230,6 +230,54 @@ pub unsafe extern "win64" fn D3D12SerializeVersionedRootSignature(
     E_NOTIMPL
 }
 
+/// `D3D12CreateRootSignatureDeserializer(blob, size, iid, out)` — refused, with the request written
+/// down.
+///
+/// A deserializer hands back a root-signature *description* parsed out of a serialized blob, and the
+/// console's serialized form is not the host's. Parsing it wrong does not fail loudly: it hands the
+/// caller a root signature whose parameters are somebody else's, which surfaces as a draw that reads
+/// the wrong constants. So the answer is a refusal.
+///
+/// The name existing is the point. `amd_fidelityfx_upscaler_xbox.dll` — a binary the title ships —
+/// imports it, and an import that cannot be resolved is a load failure for the whole process, while a
+/// refusal is one feature that does not run. This is the same trade `crates/xcrd` makes.
+///
+/// The reference forwards this call to a host `d3d12.dll`. There is no host D3D12 here yet — that is
+/// the placement question, undecided — so the log records the blob size and the interface identifier
+/// asked for, and the first launch tells us which interface the upscaler wants and how big its blobs
+/// are. That is where a real implementation starts.
+///
+/// # Safety
+///
+/// Every pointer is checked for null; the only memory read is the 16 bytes of the identifier.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn D3D12CreateRootSignatureDeserializer(
+    blob: *const c_void,
+    size: usize,
+    iid: *const u8,
+    out: *mut *mut c_void,
+) -> HResult {
+    if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null above. Refusing with a dirty out slot would let a caller that ignores
+    // the result use whatever its memory happened to hold.
+    unsafe { out.write(std::ptr::null_mut()) };
+    // SAFETY: the caller passes sixteen bytes for an interface identifier.
+    let bytes = unsafe { std::slice::from_raw_parts(iid, 16) };
+    let mut ident = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(ident, "{byte:02x}");
+    }
+    say_once(&format!(
+        "D3D12CreateRootSignatureDeserializer refused: a {size}-byte blob, interface {ident} — \
+         the console's serialized form is not the host's, and there is no host D3D12 to forward to yet"
+    ));
+    E_NOTIMPL
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,4 +407,44 @@ mod tests {
             E_INVALIDARG
         );
     }
+
+    #[test]
+    fn a_deserializer_request_is_refused_without_leaving_a_pointer_behind() {
+        let blob = [0u8; 8];
+        let iid = [0u8; 16];
+        let mut out = 0x1234_usize as *mut c_void;
+        // SAFETY: our own function, with buffers that live for this scope.
+        let hr = unsafe {
+            D3D12CreateRootSignatureDeserializer(blob.as_ptr().cast(), blob.len(), iid.as_ptr(), &mut out)
+        };
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(out.is_null(), "a refusal must not leave the caller's slot dirty");
+        // SAFETY: as above, with each argument nulled in turn.
+        assert_eq!(
+            unsafe {
+                D3D12CreateRootSignatureDeserializer(
+                    std::ptr::null(),
+                    8,
+                    iid.as_ptr(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG,
+            "a null blob is a bad argument, not a refusal"
+        );
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe {
+                D3D12CreateRootSignatureDeserializer(
+                    blob.as_ptr().cast(),
+                    0,
+                    iid.as_ptr(),
+                    &mut out,
+                )
+            },
+            E_INVALIDARG,
+            "an empty blob is malformed, and refusing it costs the caller nothing"
+        );
+    }
+
 }

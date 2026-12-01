@@ -7,7 +7,7 @@
 //! is what runs it here.
 
 use crate::exports::Backing;
-use crate::HUGE;
+use crate::{MemoryBasicInformation, HUGE};
 use core::ffi::c_void;
 
 const MEM_COMMIT: u32 = 0x0000_1000;
@@ -16,6 +16,35 @@ const MEM_RELEASE: u32 = 0x0000_8000;
 const PAGE_READWRITE: u32 = 0x04;
 // No `DLL_PROCESS_ATTACH`, and no `DllMain` above it: a Rust cdylib's exported `DllMain` is never
 // called, because the CRT enters `_DllMainCRTStartup` instead — see the note in `lib.rs`.
+
+// The host's report on one address, for `XMemVirtualQuery`. An extern block takes no doc comment,
+// so the contract is a plain one: `process` must be a valid process handle and `buffer` room for
+// `size` bytes.
+unsafe extern "system" {
+    fn VirtualQueryEx(
+        process: *mut c_void,
+        address: *const c_void,
+        buffer: *mut c_void,
+        size: usize,
+    ) -> usize;
+}
+
+/// Ask the host what it thinks of an address. None when it will not say, which the caller treats as
+/// "nothing to relay" rather than as an empty answer.
+pub fn query(process: *mut c_void, address: *const c_void) -> Option<MemoryBasicInformation> {
+    // SAFETY: a zeroed structure of the right size, filled by the host, which writes only what fits.
+    let mut info: MemoryBasicInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: the caller's contract on `process`; the buffer and its length are ours and agree.
+    let written = unsafe {
+        VirtualQueryEx(
+            process,
+            address,
+            std::ptr::addr_of_mut!(info).cast(),
+            std::mem::size_of::<MemoryBasicInformation>(),
+        )
+    };
+    (written >= std::mem::size_of::<MemoryBasicInformation>()).then_some(info)
+}
 
 unsafe extern "system" {
     fn VirtualAlloc(address: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;

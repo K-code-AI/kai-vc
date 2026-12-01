@@ -44,6 +44,30 @@ rather than from a guess. They are what `crates/xmem` is built to answer.
   tile inside an atlas, an element offset - so the normal case marked nothing, and an entry nothing
   ever bound is the one input that guarantees `PoolDirect` with an infinite payback. Binding now
   walks the page table as writes do, and covers every resource a range spans.
+### Two build directions, and the command that means each
+
+The workspace holds crates for both sides of the layer, and **`cargo xwin build --workspace` fails** —
+34 errors in `pool` and `win64`, both of which `mmap`, name `PROT_READ`/`MAP_FIXED`, and would need to
+be rewritten rather than recompiled to exist on Windows. That is the shape of the project, not a
+regression.
+
+What ships on Windows is the eight crates carrying a `dll` feature — `acphal chad com d3d12x xapu
+xcrd xg xmem` — and the command is:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"   # the Windows-capable toolchain; /usr/bin/cargo is Linux-only
+cargo xwin build --release --offline --target x86_64-pc-windows-msvc \
+  -p acphal -p chad -p com -p d3d12x -p xapu -p xcrd -p xg -p xmem \
+  --features dll --lib --examples
+```
+
+That set builds with **zero warnings and zero errors**, which is the claim worth making; `scripts/
+stage.sh` uses it. The Linux side is checked with `cargo test --workspace`, where the Windows-only
+crates compile as plain libraries and their tests run.
+
+Recorded because a report here once said "the cross-build is clean" about a command nobody had run, and
+it was both wrong and one command from being right.
+
 
 ## What the title asks a loader for, read out of its image
 

@@ -31,7 +31,7 @@
 // title outranks matching the style guide, and a renamed export is a loader that cannot find it.
 #![allow(non_snake_case)]
 
-use crate::{Ledger, WorkingSet, HUGE};
+use crate::{basic_information, BasicInformation, Ledger, MemoryBasicInformation, WorkingSet, HUGE};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
@@ -170,6 +170,17 @@ impl<B: Backing> State<B> {
     /// How many allocations have been refused at the ceiling. For the tests.
     pub fn refusals(&self) -> u32 {
         self.refusals
+    }
+
+    /// The outstanding allocation that contains `address`, as base and size.
+    ///
+    /// Linear, like every other lookup here, for the same reason: the count is in the thousands and
+    /// a table that grows without bound turns a title's leak into ours.
+    fn region(&self, address: usize) -> Option<(usize, usize)> {
+        self.live
+            .iter()
+            .find(|(base, size)| address.wrapping_sub(*base) < *size)
+            .copied()
     }
 
     /// Shared by both frees. False when the address was never ours.
@@ -384,6 +395,63 @@ pub unsafe extern "win64" fn XMemGetWorkingSetStatistics(which: u32, out: *mut W
 
 /// `XMemTransferMemory(kind, size)`: kind 0 hands title memory to the system, which lowers the
 /// ceiling the title is told about. Other kinds move tools memory, which does not exist here.
+/// The host's own view of an address, where there is a host to ask.
+///
+/// Off Windows there is nothing to ask, and the answer comes only from what we handed out — which is
+/// enough for the tests, and honest about being enough.
+#[cfg(all(windows, feature = "dll"))]
+fn host_query(process: *mut core::ffi::c_void, address: *const core::ffi::c_void) -> Option<MemoryBasicInformation> {
+    crate::windows::query(process, address)
+}
+
+#[cfg(not(all(windows, feature = "dll")))]
+fn host_query(
+    _process: *mut core::ffi::c_void,
+    _address: *const core::ffi::c_void,
+) -> Option<MemoryBasicInformation> {
+    None
+}
+
+/// `XMemVirtualQuery(process, address, out)` — the console's memory query, filled with the host's
+/// information plus the XMem class flags.
+///
+/// The only caller this title has is the BVH builder it ships, and what it wants to know is whether
+/// an address is graphics memory. Here it is, for every committed page, for the reason in
+/// [`GRAPHICS`]. What this does that a bare relay does not: an address the host's answer is thin
+/// about is still answered when it is one of ours, because we know the extent we handed out — and an
+/// address that neither can speak for is refused rather than given a fabricated run length, since the
+/// caller sizes a buffer from that number.
+///
+/// # Safety
+///
+/// `out` must point at room for a [`BasicInformation`]. `process` is a process handle, and the
+/// pseudo handle for the current process is what a title passes.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn XMemVirtualQuery(
+    process: *mut core::ffi::c_void,
+    address: *const core::ffi::c_void,
+    out: *mut BasicInformation,
+) -> Bool {
+    if out.is_null() {
+        return NO;
+    }
+    let ours = state().and_then(|shared| lock(shared).region(address as usize));
+    match basic_information(host_query(process, address), ours) {
+        Some(info) => {
+            // SAFETY: checked non-null above, and the title passes room for the structure.
+            unsafe { out.write(info) };
+            YES
+        }
+        None => {
+            // Say nothing rather than something wrong, but leave the structure empty so a caller
+            // that ignored the return value finds a zero region size rather than a plausible one.
+            // SAFETY: checked non-null above; all-zero is a valid and deliberately empty answer.
+            unsafe { out.write(std::mem::zeroed()) };
+            NO
+        }
+    }
+}
+
 #[cfg_attr(feature = "dll", unsafe(no_mangle))]
 pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> Bool {
     const TITLE_TO_SYSTEM: u32 = 0;

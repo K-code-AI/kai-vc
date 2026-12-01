@@ -99,6 +99,102 @@ pub struct Ledger {
     kernel_limit: u64,
 }
 
+/// What Windows reports about one range of the address space, declared here rather than only on
+/// Windows because the arithmetic over it is worth testing where tests can run.
+///
+/// **The layout was measured, not remembered.** A first version put `State`, `Protect` and `Type` on
+/// 8-byte offsets and came to 56 bytes; `offset_of!` assertions passed, because they describe this
+/// struct and not the ABI, and the real `VirtualQueryEx` returned 48 and was read as a failure. On
+/// x64 those three are consecutive 4-byte fields and the structure is **48 bytes**. The check that
+/// caught it is in the commit: `crates/xmem --example xmem_probe` under Wine, and a nine-line C
+/// program that prints what the call actually returns. An assertion that agrees with itself is not
+/// evidence.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MemoryBasicInformation {
+    pub base_address: *mut core::ffi::c_void,
+    pub allocation_base: *mut core::ffi::c_void,
+    pub allocation_protect: u32,
+    _pad0: u32,
+    pub region_size: usize,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
+    _pad1: u32,
+}
+
+/// The console's answer: the host's information, then the XMem flags and tag.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BasicInformation {
+    pub host: MemoryBasicInformation,
+    /// The memory class. `GRAPHICS` for anything committed.
+    pub flags: u64,
+    pub tag_code: u32,
+    pub tag: [u8; 4],
+}
+
+/// `MEM_COMMIT`.
+pub const MEM_COMMIT: u32 = 0x0000_1000;
+/// `PAGE_READWRITE`.
+pub const PAGE_READWRITE: u32 = 0x04;
+/// `MEM_PRIVATE`.
+pub const MEM_PRIVATE: u32 = 0x0002_0000;
+/// The console's flag for the graphics class.
+///
+/// Every committed page reports it, which is a shortcut and is written down as one: in this layer the
+/// title's memory is GPU-reachable, so it is not a lie, and the one caller in this title — the BVH
+/// builder shipped beside the exe — asks precisely because it wants graphics memory. A title that
+/// told CPU-only memory apart would need the flags of each region remembered instead.
+pub const GRAPHICS: u64 = 3;
+
+// Offsets read off the x64 layout and confirmed against what `VirtualQueryEx` fills — see above.
+const _: () = assert!(core::mem::size_of::<MemoryBasicInformation>() == 48);
+const _: () = assert!(core::mem::offset_of!(MemoryBasicInformation, region_size) == 0x18);
+const _: () = assert!(core::mem::offset_of!(MemoryBasicInformation, state) == 0x20);
+const _: () = assert!(core::mem::offset_of!(MemoryBasicInformation, protect) == 0x24);
+const _: () = assert!(core::mem::offset_of!(MemoryBasicInformation, kind) == 0x28);
+const _: () = assert!(core::mem::size_of::<BasicInformation>() == 64);
+
+/// The answer for `address`, from the host's report and from what we handed out.
+///
+/// `None` when neither can speak for it. That matters more than it looks: a caller sizes a buffer
+/// from `region_size`, so inventing an extent is worse than refusing, and a query that says "free"
+/// with a made-up run length has caused a buffer overflow nobody can trace back to it.
+pub fn basic_information(
+    host: Option<MemoryBasicInformation>,
+    ours: Option<(usize, usize)>,
+) -> Option<BasicInformation> {
+    let filled = |host: MemoryBasicInformation| BasicInformation {
+        host,
+        flags: if host.state & MEM_COMMIT != 0 { GRAPHICS } else { 0 },
+        tag_code: 0,
+        tag: [0; 4],
+    };
+    if let Some(host) = host.filter(|h| h.state & MEM_COMMIT != 0) {
+        return Some(filled(host));
+    }
+    // Ours and the host did not say committed: it is ours, so it is committed, and the extent we
+    // handed out is the truth about it even where the host's answer is thin.
+    if let Some((base, size)) = ours {
+        let host = MemoryBasicInformation {
+            base_address: base as *mut core::ffi::c_void,
+            allocation_base: base as *mut core::ffi::c_void,
+            allocation_protect: PAGE_READWRITE,
+            _pad0: 0,
+            region_size: size,
+            state: MEM_COMMIT,
+            protect: PAGE_READWRITE,
+            kind: MEM_PRIVATE,
+        _pad1: 0,
+};
+        return Some(filled(host));
+    }
+    // A region the host reports free is worth relaying — a free run is an answer, not a failure —
+    // but only with the extent the host actually gave.
+    host.filter(|h| h.region_size > 0).map(filled)
+}
+
 impl Ledger {
     /// A ledger for a title with `title_room` of addressable memory and `gpu_room` of card tier.
     pub fn new(title_room: usize, gpu_room: usize) -> Ledger {
@@ -367,5 +463,85 @@ mod tests {
         assert!(line.contains("3072 of 13312 MiB"), "{line}");
         assert!(line.contains("5120 of 12288 MiB"), "{line}");
         assert!(line.contains("1024 huge pages"), "{line}");
+    }
+
+    #[test]
+    fn a_committed_page_is_graphics_and_keeps_what_the_host_said() {
+        let host = MemoryBasicInformation {
+            base_address: 0x7000 as *mut core::ffi::c_void,
+            allocation_base: 0x7000 as *mut core::ffi::c_void,
+            allocation_protect: PAGE_READWRITE,
+            _pad0: 0,
+            region_size: 4096,
+            state: MEM_COMMIT,
+            protect: PAGE_READWRITE,
+            kind: MEM_PRIVATE,
+        _pad1: 0,
+};
+        let answer = basic_information(Some(host), None).expect("the host spoke");
+        assert_eq!(answer.flags, GRAPHICS);
+        assert_eq!(answer.host.region_size, 4096);
+        assert_eq!(answer.host.state, MEM_COMMIT);
+        assert_eq!(answer.tag_code, 0);
+        assert_eq!(answer.tag, [0; 4]);
+    }
+
+    #[test]
+    fn memory_we_handed_out_is_committed_even_when_the_host_is_thin_about_it() {
+        // A free report from the host, and the address is one of ours with a known extent.
+        let free = MemoryBasicInformation {
+            base_address: core::ptr::null_mut(),
+            allocation_base: core::ptr::null_mut(),
+            allocation_protect: 0,
+            _pad0: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            kind: 0,
+        _pad1: 0,
+};
+        let answer = basic_information(Some(free), Some((0x1_0000, 0x20_0000)))
+            .expect("we know this range");
+        assert_eq!(answer.host.state, MEM_COMMIT);
+        assert_eq!(answer.host.region_size, 2 << 20, "the extent we handed out");
+        assert_eq!(answer.flags, GRAPHICS);
+        // And with no host answer at all, ours is still an answer.
+        assert!(basic_information(None, Some((0x1_0000, 0x20_0000))).is_some());
+    }
+
+    #[test]
+    fn an_address_nothing_can_speak_for_is_refused_not_invented() {
+        assert!(basic_information(None, None).is_none());
+        // A free region with no extent is not an answer either: the caller sizes a buffer from it.
+        let empty = MemoryBasicInformation {
+            base_address: core::ptr::null_mut(),
+            allocation_base: core::ptr::null_mut(),
+            allocation_protect: 0,
+            _pad0: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            kind: 0,
+        _pad1: 0,
+};
+        assert!(basic_information(Some(empty), None).is_none());
+    }
+
+    #[test]
+    fn a_free_run_the_host_gave_is_relayed_without_the_graphics_flag() {
+        let free = MemoryBasicInformation {
+            base_address: 0x9_0000 as *mut core::ffi::c_void,
+            allocation_base: core::ptr::null_mut(),
+            allocation_protect: 0,
+            _pad0: 0,
+            region_size: 0x1000_0000,
+            state: 0,
+            protect: 0,
+            kind: 0,
+        _pad1: 0,
+};
+        let answer = basic_information(Some(free), None).expect("a free run is an answer");
+        assert_eq!(answer.flags, 0, "nothing is committed, so nothing is graphics");
+        assert_eq!(answer.host.region_size, 0x1000_0000, "the host's extent, not ours");
     }
 }

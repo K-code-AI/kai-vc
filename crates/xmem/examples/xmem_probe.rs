@@ -30,10 +30,11 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "XMemAlloc",
     "XMemAllocDefault",
     "XMemAllocatePhysicalPages",
+    "XMemVirtualQuery",
     "XMemFree",
     "XMemFreeDefault",
     "XMemFreePhysicalPages",
@@ -159,6 +160,53 @@ fn main() {
             }
             unsafe { free(p, 0) };
             println!("ok    given back");
+        }
+    }
+
+    // `XMemVirtualQuery`, which the title's BVH builder is the only caller of. Read as nine words,
+    // because the structure is 48 bytes of host information plus a flags word, a tag code and a
+    // 4-byte tag — 64 bytes, eight words. A field at the wrong offset is the failure mode here: the
+    // first version of this struct said 56 and every assertion in the crate agreed with itself.
+    match resolved.iter().find(|(n, _)| *n == "XMemVirtualQuery") {
+        None => {
+            println!("FAIL  XMemVirtualQuery was not resolved above");
+            failures += 1;
+        }
+        Some((_, at)) => {
+            // SAFETY: our own function, called with the signature the title uses.
+            let query: unsafe extern "win64" fn(*mut c_void, *const c_void, *mut u64) -> i32 =
+                unsafe { std::mem::transmute(*at) };
+            let current = -1isize as *mut c_void; // the pseudo handle for this process
+            let mut words = [0u64; 8];
+            let here = &words as *const [u64; 8] as *const c_void;
+            // SAFETY: our own function, our own buffer, our own process.
+            let answered = unsafe { query(current, here, words.as_mut_ptr()) };
+            let state = (words[4] & 0xffff_ffff) as u32;
+            if answered != 1 {
+                println!("FAIL  XMemVirtualQuery refused an address the process is standing on");
+                failures += 1;
+            } else if state & 0x1000 == 0 {
+                println!("FAIL  it did not report the stack as committed (state {state:#x})");
+                failures += 1;
+            } else if words[6] != 3 {
+                println!("FAIL  a committed page reported flags {}, not graphics (3)", words[6]);
+                failures += 1;
+            } else {
+                println!(
+                    "ok    XMemVirtualQuery relayed the host and called the page graphics memory"
+                );
+            }
+            // An address nobody owns must not hand back a run length to use. What the host says is
+            // printed either way: this is the one query the BVH builder makes in anger, so its
+            // answer for a hole is worth having on record.
+            let mut hole = [7u64; 8];
+            // SAFETY: as above; the address is deliberately not ours and is never dereferenced.
+            let answered =
+                unsafe { query(current, 0x0000_0001_0000 as *const c_void, hole.as_mut_ptr()) };
+            println!(
+                "note  an address nobody owns answered {answered} with region size {:#x}",
+                hole[3]
+            );
         }
     }
 
