@@ -817,3 +817,46 @@ pages rather than an enumeration of tracked resources. And a frame that walks 8,
 to discover 96% of them need nothing spends 9.5 ms learning that; the design has to be driven by
 what changed, not by what exists. Our layer logs this breakdown from the first commit that
 renders, because the reference line could not answer the last 45 ms without a rebuild.
+## What the field reports, and what each number prices
+
+Pulled 2026-12-01 into `/Data/Scarlet/inspiration`: `SlaktarnVI`, `VI-BR-PORT`, `forge9`, `klbf-lab` and `El1xr`
+joined the set already there, and the existing repos were fetched. **Every number below is someone's README number
+— self-reported, one machine each, never reproduced here.** They are recorded because they price decisions, not
+because they say anything about this layer's performance.
+
+- **Wine's `wineserver` finds memory views by walking a list.** `SlaktarnVI` patches it to a lookup by address, and
+  reports a map or unmap going **0.36 ms → 0.015 ms**, calling it "the important one for speed". A console title
+  maps and unmaps views through `xmem` constantly, so under Wine that walk sits on our frame path however many
+  times a frame the title does it: at the unpatched cost, a few hundred of them is a frame budget spent in the
+  server. This is the sharpest input yet to the native-versus-Wine placement question, and it cuts both ways — the
+  patch is real, and carrying a private Wine build pinned to a Valve tag is a cost of its own.
+- **Wine races a section map over a placeholder.** Their view tests fail 5 of 60 on Proton's own `ntdll` and 0 of
+  100 patched; the same patch adds a write watch for mapped views, which is *off* by default because it was slower
+  in the title, and which makes `GetWriteWatch` answer ranges with holes — something Windows and unpatched Wine
+  refuse. Two consequences: our watch is `userfaultfd` and not `GetWriteWatch`, so it is not exposed to that
+  contract, and if the title ever calls `GetWriteWatch` itself it is asking for a Windows-shaped answer under Wine.
+- **30 fps on the Series S profile is not a hardware ceiling.** `VI-BR-PORT` reports 27–30 fps on an 8 GB RTX
+  4060 Ti on that profile. The bar in this project's objective has been met on a card weaker than the one this
+  repository is developed on, which removes "the GPU is the limit" as an explanation for anything.
+- **A layout answer can be checked against the GDK, not against a header.** The same fork reports 212 of 227
+  texture layout cases matching the installed GDK's texture library. When `xg`'s swizzle answers go past what its
+  own evidence supports, that is the oracle to measure against — a header says what the API permits, the GDK says
+  what the console computes.
+- **An independent Rust layer for this title exists, and it is at about 2 fps.** `TuxBox` runs the same build on
+  Linux, GPU-bound, under 9 GB of card memory at the story intro, and reports the title **asserting on its own full
+  `INSTANCE_LIST` pool**. Two lessons, both structural: a starvation failure stops this title rather than degrading
+  it, which is an argument for loud refusals and against letting a pool run dry quietly; and the frame-time wall is
+  not ours alone, so the measurements other layers publish are comparable even when their code is not.
+- **Shader translation is the field's shared wall, and doing it offline is the answer they converged on.** One fork
+  precompiles 28,121 shader programs in 34 s on an i9-14900K; `TuxBox`'s cold launch spends minutes translating and
+  has seen a single pipeline take the driver about three minutes. This is the same cost our own ceiling analysis
+  measures as `preparing`, and it says the fix is ahead of the frame rather than in it — which is what
+  `crates/pipes` exists to be.
+- **Running out of card memory is a product decision someone has already made.** `VI-BR-PORT`'s 8 GB behaviour is
+  "no black for a frame, blurry instead of black when the card is full, small textures kept apart"; `cool_fox`
+  defers texture work under pressure and allocates mip levels on demand, reporting about 3 GB saved. The policy this
+  layer's VRAM-as-cache should fail to is the same one: quality down, never black, never a hole.
+
+`forge9` is the one worth reading before the shader work starts: an LLVM-validated RDNA2 disassembler, a shader
+parser and a documented RPF9 container, all in Rust, which is the offline route into the title's shader pack — the
+kind of measurement that answers a question without launching anything.
