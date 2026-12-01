@@ -187,7 +187,7 @@ static void render(int mode, float du, float dv) {
     push[0] = (float)mode; /* the shader reads it as an int, and only ever compares it to 0, 1 or 2 */
     push[1] = du;
     push[2] = dv;
-    push[3] = 0.0f;
+    push[3] = (float)WIDTH; /* the image edge: one shader serves every size in the project */
     vk_push(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
     vk_draw(cmd, 3, 1, 0, 0);
     vk_end_render(cmd);

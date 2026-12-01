@@ -223,10 +223,25 @@ Three things this does not prove, kept in view:
   ```
 
   BC3's expected alpha is 200, which is the endpoint written into the block's alpha sub-block — so that
-  pass also says the alpha block was decoded from our memory rather than defaulted to opaque. Rewriting
-  all sixteen endpoints and re-rendering with nothing flushed came back with the new colours, as it did
-  for RGBA8. What remains unproven is narrower now: BC4/BC5/BC6H/BC7 decode (same mechanism, different
-  bit layouts), and mip selection on a multi-level imported image.
+  pass also says the alpha block was decoded from our memory rather than defaulted to opaque.
+
+  **BC4 and BC5 pass the same four checks**, one and two single-channel blocks: the expected value is the
+  endpoint byte itself, because index 0 is the first endpoint in both the 8-value and the 5-value alpha
+  mode, so the answer is again arithmetic. BC5 uses deliberately different endpoints for its two channels,
+  which is what makes a swapped-block error visible rather than plausible.
+
+  All five variants — RGBA8, BC1, BC3, BC4, BC5 — pass, built from **one** shader whose image edge comes
+  from a push constant. That last part was forced by a mistake worth recording: the SPIR-V header is
+  generated and shared, and when the compressed spike needed a 16-texel edge while the RGBA8 spike needed
+  64, the header silently carried whichever was generated last. BC1 and BC3 reported PASS while their
+  build had actually failed and stale binaries ran — and once the build error was fixed, the 16×16 image
+  sampled at a quarter scale, so every block but the first decoded as block zero. Baking the size into
+  the shader was the bug; a constant that belongs to the draw belongs in the draw.
+
+  What remains unproven is narrow: **BC6H and BC7 decode**. They are left deliberately — hand-encoding
+  BC7's partitions and P-bits is intricate enough that a mismatch would more likely mean the test was
+  wrong than the driver was, and the RGBA8 and BC1/3/4/5 results already cover import, pitch, addressing,
+  alpha and unflushed CPU writes. Mip selection on a multi-level imported image is the other gap.
 - **`create` succeeded for ETC2, which supports nothing.** Image creation does not validate usage against
   format features: the feature bits said no and the import said no, and the create said nothing. Do not
   read "created" as "supported" anywhere in this table.

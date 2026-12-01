@@ -61,14 +61,38 @@ static unsigned short BLOCK565[16] = {
 };
 
 #define BLOCKS (SIDE / 4)
-#ifdef USE_BC3
+
+/* Which compressed format, chosen at build time. BC1 and BC3 carry colour in the 565 endpoints; BC4 and
+ * BC5 carry one and two single-channel blocks, whose first byte is an endpoint that index 0 selects
+ * exactly — so the same "the answer is arithmetic" property holds there. The endpoints are variables
+ * rather than constants because the coherency check has to *change* what the image decodes to; a rewrite
+ * that left the expectation alone would pass without proving anything. */
+#if defined(USE_BC4) || defined(USE_BC5)
+#define SINGLE_CHANNEL 1
+#ifdef USE_BC5
 #define BLOCK_BYTES 16
-#define EXPECT_ALPHA 200
 #else
 #define BLOCK_BYTES 8
-#define EXPECT_ALPHA 255
+#endif
+#else
+#ifdef USE_BC3
+#define BLOCK_BYTES 16
+#else
+#define BLOCK_BYTES 8
+#endif
 #endif
 
+
+/* The alpha endpoints. Index 0 is the first endpoint in both the 8-value and 5-value alpha modes, so the
+ * decoded channel is this byte, not a blend of it with anything. */
+static unsigned char g_alpha0 = 200;
+#ifdef USE_BC5
+static unsigned char g_alpha1 = 137; /* the green block's endpoint, deliberately a different value */
+#endif
+
+#if defined(__GNUC__)
+__attribute__((unused)) /* BC4 and BC5 have no colour endpoints to expand */
+#endif
 static void expand565(unsigned short c, unsigned char *rgb) {
     unsigned r = (c >> 11) & 0x1F, g = (c >> 5) & 0x3F, b = c & 0x1F;
     rgb[0] = (unsigned char)((r << 3) | (r >> 2));
@@ -77,8 +101,23 @@ static void expand565(unsigned short c, unsigned char *rgb) {
 }
 
 static void expect_texel(int x, int y, unsigned char *rgba) {
+#ifdef SINGLE_CHANNEL
+    rgba[0] = g_alpha0;
+#ifdef USE_BC5
+    rgba[1] = g_alpha1;
+#else
+    rgba[1] = 0; /* BC4 samples as (R, 0, 0, 1) */
+#endif
+    rgba[2] = 0;
+    rgba[3] = 255;
+#else
     expand565(BLOCK565[(y / 4) * BLOCKS + (x / 4)], rgba);
-    rgba[3] = EXPECT_ALPHA;
+#ifdef USE_BC3
+    rgba[3] = g_alpha0;
+#else
+    rgba[3] = 255;
+#endif
+#endif
 }
 
 /* Write the image as blocks: colour0 = colour1 and every 2-bit index 0, which makes a block one solid
@@ -89,11 +128,20 @@ static void fill_blocks(void *base) {
     for (int by = 0; by < BLOCKS; by++) {
         for (int bx = 0; bx < BLOCKS; bx++) {
             unsigned char *block = p + ((size_t)by * BLOCKS + bx) * BLOCK_BYTES;
+#ifdef SINGLE_CHANNEL
+            memset(block, 0, BLOCK_BYTES);
+            block[0] = g_alpha0; /* a0 */
+            block[1] = g_alpha0; /* a7: equal endpoints leave every index at a0 */
+#ifdef USE_BC5
+            block[8] = g_alpha1;
+            block[9] = g_alpha1;
+#endif
+#else
             unsigned short c = BLOCK565[by * BLOCKS + bx];
 #ifdef USE_BC3
             memset(block, 0, 8);
-            block[0] = 200;
-            block[1] = 200;
+            block[0] = g_alpha0;
+            block[1] = g_alpha0;
             block += 8;
 #endif
             block[0] = (unsigned char)(c & 0xFF);
@@ -101,6 +149,7 @@ static void fill_blocks(void *base) {
             block[2] = (unsigned char)(c & 0xFF);
             block[3] = (unsigned char)(c >> 8);
             memset(block + 4, 0, 4);
+#endif
         }
     }
 }
@@ -230,7 +279,7 @@ static void render(int mode, float du, float dv) {
     push[0] = (float)mode; /* the shader reads it as an int, and only ever compares it to 0, 1 or 2 */
     push[1] = du;
     push[2] = dv;
-    push[3] = 0.0f;
+    push[3] = (float)WIDTH; /* the image edge: one shader serves every size in the project */
     vk_push(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
     vk_draw(cmd, 3, 1, 0, 0);
     vk_end_render(cmd);
@@ -401,8 +450,12 @@ int main(void) {
         host = (void *)(((uintptr_t)raw + alignment - 1) & ~(uintptr_t)(alignment - 1));
         fill_blocks(host);
         printf("ok    %d x %d %s written by the CPU at %p, %zu-byte aligned\n", WIDTH, HEIGHT,
-#ifdef USE_BC3
+#if defined(USE_BC3)
                "BC3",
+#elif defined(USE_BC4)
+               "BC4",
+#elif defined(USE_BC5)
+               "BC5",
 #else
                "BC1",
 #endif
@@ -472,8 +525,12 @@ int main(void) {
         ic.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ic.pNext = &ext;
         ic.imageType = VK_IMAGE_TYPE_2D;
-#ifdef USE_BC3
+#if defined(USE_BC3)
         ic.format = VK_FORMAT_BC3_UNORM_BLOCK;
+#elif defined(USE_BC4)
+        ic.format = VK_FORMAT_BC4_UNORM_BLOCK;
+#elif defined(USE_BC5)
+        ic.format = VK_FORMAT_BC5_UNORM_BLOCK;
 #else
         ic.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 #endif
@@ -606,8 +663,12 @@ int main(void) {
         iv.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         iv.image = image;
         iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
-#ifdef USE_BC3
+#if defined(USE_BC3)
         iv.format = VK_FORMAT_BC3_UNORM_BLOCK;
+#elif defined(USE_BC4)
+        iv.format = VK_FORMAT_BC4_UNORM_BLOCK;
+#elif defined(USE_BC5)
+        iv.format = VK_FORMAT_BC5_UNORM_BLOCK;
 #else
         iv.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
 #endif
@@ -848,6 +909,10 @@ int main(void) {
          * title has to be staged and the pool saves nothing. */
         /* The load-bearing rewrite: change every block's endpoints and see whether the next frame
          * decodes the new colours with nothing flushed in between. */
+        g_alpha0 = 91;
+#ifdef USE_BC5
+        g_alpha1 = 43;
+#endif
         for (int i = 0; i < 16; i++)
             BLOCK565[i] = (unsigned short)(~BLOCK565[i] & 0xFFFF);
         fill_blocks(host);
