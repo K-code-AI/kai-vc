@@ -762,8 +762,10 @@ a tiling we cannot read would be paying twice.
    a floor — a clean re-run belongs alongside the first measurement that matters.
 2. **Locality per resource kind**, measured from the title's real access patterns rather than from a
    synthetic scramble.
-3. **Texel counts per resource.** `resident` takes them as an argument and the tests assume 4 bytes
-   per texel; the host must pass the real number from the format.
+3. **Texel counts per resource, plumbed through.** What the format costs is no longer unknown —
+   `xg::format_info` gives bytes and block edge for a `DXGI_FORMAT`, and `xg::linear_allocation` turns a
+   description into bytes — so `resident`'s assumed 4 bytes per texel is now a wire problem rather than a
+   research one. It waits on item 4, the host layer that has a description in hand to pass along.
 4. **The host layer above pool + gpu + watch**: answering the title's calls without reproducing
    `preparing`, and a per-frame attribution line in the ordinary log from the first commit that
    renders.
