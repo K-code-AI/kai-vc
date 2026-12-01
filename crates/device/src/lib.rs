@@ -252,6 +252,145 @@ pub unsafe extern "system" fn check_feature_support(
     com::DXGI_UNSUPPORTED
 }
 
+/// Slot 15. One descriptor handle, how wide it is, by heap type.
+///
+/// These are the console's numbers and not PC D3D12's, which is the whole reason this is written down
+/// rather than copied from a header: on PC the four heaps are 32, 64, 32, 32, and here the second is
+/// *smaller* than PC's and the last two four times larger. A title that sized a heap with PC's
+/// increments would write past the end of one we laid out with ours, and the corruption would show up
+/// as a resource that reads back wrong rather than as a call that failed.
+///
+/// The values come from an implementation that runs this title. Which heap each index is has not been
+/// confirmed — only that the array is what that implementation answers with, and that answering 0 for a
+/// kind outside it is what keeps an unknown heap from being sized at all.
+pub extern "system" fn descriptor_increment(_this: *const Header, kind: u32) -> u32 {
+    [32, 16, 128, 128]
+        .get(kind as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Slot 37. Nothing has gone wrong with the card, which is true right now and will not be for long.
+///
+/// This is not a stub to be proud of: when the card *is* lost, the title's recovery path runs through
+/// here, and answering success past that point hides the reason and keeps the title drawing into a
+/// device that no longer exists. It belongs rewritten the day there is a card-loss path to report.
+pub extern "system" fn device_removed_reason(_this: *const Header) -> HResult {
+    com::S_OK
+}
+
+/// Slot 69. The debug error filter, accepted and forgotten.
+///
+/// Nothing reads the argument, so nothing is read: the caller passes it in a register and cleans up
+/// itself, which is what makes ignoring it safe rather than lucky.
+pub extern "system" fn debug_filter(_this: *const Header) -> HResult {
+    com::S_OK
+}
+
+/// A range of title memory handed to the device as a page pool, device method 0x250.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagePool {
+    /// The device address the range starts at — in this design, a CPU address too.
+    pub address: u64,
+    /// The length in pages, as the title counted them.
+    pub pages: u32,
+}
+
+/// A page is 64 KiB here, which is an inference and says so: the only hard evidence is that the
+/// implementation running this title requires the address to be 64 KiB aligned, and a page size that
+/// is not the alignment a call insists on would be a strange choice. If the first launch shows pools
+/// whose implied sizes are nonsense, this is the number to change.
+pub const PAGE: u64 = 65_536;
+
+impl PagePool {
+    /// The range's length in bytes under that reading of `pages`.
+    pub fn bytes(self) -> usize {
+        self.pages as usize * PAGE as usize
+    }
+}
+
+/// Every pool the title has registered, by handle.
+static POOLS: std::sync::Mutex<Vec<Option<PagePool>>> = std::sync::Mutex::new(Vec::new());
+
+fn pools() -> std::sync::MutexGuard<'static, Vec<Option<PagePool>>> {
+    POOLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What is registered, for the rest of the layer and for tests.
+pub fn page_pools() -> Vec<PagePool> {
+    pools().iter().flatten().copied().collect()
+}
+
+/// Slot 74. The title tells the device that a range of its memory is available for streaming, and gets
+/// a handle back.
+///
+/// The reference implementation notes this and does nothing with it, and this does not either — not
+/// from disagreement, but because what the range is *for* is only visible once something streams
+/// through it. What it is worth now is the log line: it is the title saying out loud how much memory it
+/// intends to move, in its own words, before any of our code decides anything.
+///
+/// # Safety
+///
+/// `out` must point at a writable `usize`.
+pub unsafe extern "system" fn register_page_pool(
+    _this: *const Header,
+    address: u64,
+    pages: u32,
+    out: *mut usize,
+) -> HResult {
+    if out.is_null() || pages == 0 || !address.is_multiple_of(PAGE) {
+        return com::E_INVALIDARG;
+    }
+    let pool = PagePool { address, pages };
+    let mut registered = pools();
+    // Freed handles are reused. A title that registers a pool per level and releases it again would
+    // otherwise grow this list forever, and a handle list that outlives the game's memory is the same
+    // mistake as a leak with better documentation.
+    let handle = match registered.iter().position(|slot| slot.is_none()) {
+        Some(free) => {
+            registered[free] = Some(pool);
+            free + 1
+        }
+        None => {
+            registered.push(Some(pool));
+            registered.len()
+        }
+    };
+    println!(
+        "device: page pool {handle} registered at {address:#x}: {} pages, {} MiB",
+        pool.pages,
+        pool.bytes() >> 20
+    );
+    // SAFETY: checked non-null above, and the title passes room for a handle.
+    unsafe { out.write(handle) };
+    com::S_OK
+}
+
+/// Slot 75. Give a page pool back. An unknown or already-released handle is refused rather than
+/// ignored, because the difference between those two is a title's bug we would rather see.
+pub extern "system" fn unregister_page_pool(_this: *const Header, handle: usize) -> HResult {
+    // Zero is not a handle this function ever handed out, and `handle - 1` below is what makes that
+    // worth checking rather than leaving to the bounds check.
+    if handle == 0 {
+        return com::E_INVALIDARG;
+    }
+    let mut registered = pools();
+    match registered.get_mut(handle - 1) {
+        Some(Some(pool)) => {
+            println!(
+                "device: page pool {handle} released: {:#x}, {} MiB",
+                pool.address,
+                pool.bytes() >> 20
+            );
+            registered[handle - 1] = None;
+            com::S_OK
+        }
+        _ => com::E_INVALIDARG,
+    }
+}
+
 /// Slot 0. The device answers for `IUnknown` and for every device level; anything else is refused with
 /// a null out pointer.
 ///
@@ -306,6 +445,11 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[6] = set_name as *const ();
     f[7] = node_count as *const ();
     f[13] = check_feature_support as *const ();
+    f[15] = descriptor_increment as *const ();
+    f[37] = device_removed_reason as *const ();
+    f[69] = debug_filter as *const ();
+    f[74] = register_page_pool as *const ();
+    f[75] = unregister_page_pool as *const ();
     Table(f)
 };
 
@@ -468,5 +612,74 @@ mod tests {
         // SAFETY: the refusal reads nothing but the object pointer, which here is null on purpose.
         let hr = unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn(*const Header) -> HResult>(FUNCTIONS.slot(133))(std::ptr::null()) };
         assert_eq!(hr, com::DXGI_UNSUPPORTED);
+    }
+
+    /// The pools are one global list, so the tests that touch them take turns the same way the
+    /// allocator's tests do — without it, two threads assert about handles the other one made.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn pools_turn() -> std::sync::MutexGuard<'static, ()> {
+        TURN.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[test]
+    fn descriptor_handles_are_the_console_sizes_not_pcs() {
+        let increment = |kind| descriptor_increment(std::ptr::null(), kind);
+        assert_eq!(
+            (0..4).map(increment).collect::<Vec<_>>(),
+            vec![32, 16, 128, 128],
+            "PC would say 32, 64, 32, 32"
+        );
+        assert_eq!(increment(4), 0, "an unknown heap is sized at nothing");
+    }
+
+    #[test]
+    fn a_page_pool_is_registered_and_given_back() {
+        let _turn = pools_turn();
+        let mut handle = 0usize;
+        let pool = 0x1_0000_0000u64;
+        // 2048 pages of 64 KiB is 128 MiB.
+        assert_eq!(
+            unsafe { register_page_pool(std::ptr::null(), pool, 2048, &mut handle) },
+            com::S_OK
+        );
+        assert_eq!(page_pools(), vec![PagePool { address: pool, pages: 2048 }]);
+        assert_eq!(page_pools()[0].bytes(), 128 << 20);
+        assert_eq!(unregister_page_pool(std::ptr::null(), handle), com::S_OK);
+        assert!(page_pools().is_empty(), "released means gone from the list");
+        // The same handle comes back rather than a new one each time.
+        assert_eq!(
+            unsafe { register_page_pool(std::ptr::null(), pool, 1, &mut handle) },
+            com::S_OK
+        );
+        assert_eq!(handle, page_pools().len(), "a freed handle is reused");
+        assert_eq!(unregister_page_pool(std::ptr::null(), handle), com::S_OK);
+    }
+
+    #[test]
+    fn a_page_pool_that_cannot_be_a_pool_is_refused() {
+        let _turn = pools_turn();
+        let mut handle = 0usize;
+        let ok = 0x1_0000_0000u64;
+        // A null out pointer is refused before anything is recorded.
+        assert_eq!(
+            unsafe { register_page_pool(std::ptr::null(), ok, 8, std::ptr::null_mut()) },
+            com::E_INVALIDARG
+        );
+        assert!(page_pools().is_empty());
+        // An empty pool says nothing, and a misaligned address cannot be one.
+        assert_eq!(
+            unsafe { register_page_pool(std::ptr::null(), ok, 0, &mut handle) },
+            com::E_INVALIDARG
+        );
+        assert_eq!(
+            unsafe { register_page_pool(std::ptr::null(), ok + 1, 8, &mut handle) },
+            com::E_INVALIDARG
+        );
+        assert!(page_pools().is_empty(), "a refusal records nothing");
+        // And handles that were never handed out, or already returned, are refused rather than
+        // quietly accepted: the difference between those two is a bug in the title.
+        assert_eq!(unregister_page_pool(std::ptr::null(), 0), com::E_INVALIDARG);
+        assert_eq!(unregister_page_pool(std::ptr::null(), 999_999), com::E_INVALIDARG);
     }
 }

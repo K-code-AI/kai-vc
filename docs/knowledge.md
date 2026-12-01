@@ -187,6 +187,31 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
 
+## The console device table: what is actually needed, and what a handle costs
+
+The console's `ID3D12Device` is 160 slots. An implementation that runs this title fills **51** of them
+and lets the rest fall through to a logging stub, which makes that 51 the practical minimum for this
+title — not the whole of D3D12, and not nothing either. Our `crates/device` names all 160 and answers a
+few; every refusal prints the slot number, its byte offset and its name, which is what turns a first
+launch from a crash into a list.
+
+Three facts from that table worth more than the slot numbers:
+
+- **Descriptor handles are the console's sizes, not PC's.** The four heap kinds are `32, 16, 128, 128`;
+  PC D3D12 says `32, 64, 32, 32`. A title multiplies its descriptor count by this answer to size a heap,
+  so getting it wrong does not fail a call — it writes past the end of a heap we laid out, and shows up
+  as a resource reading back wrong somewhere far away. Which kind is which index is still inferred; the
+  array is what a working implementation answers.
+- **Page pools are recorded, not used.** `RegisterPagePool` / `UnregisterPagePool` (0x250, 0x258) hand the
+  device a range of the title's own memory and get a handle back, and the working implementation notes it
+  and does nothing. So it is not the channel the title's memory arrives through — the channel is
+  **0x428 `CreateResourceAtAddress`**, whose own comment says it plainly: *GPU addresses are CPU
+  addresses, so the resource is a view of that memory*. That slot is the UMA design's front door, and it
+  is the largest thing still refused.
+- **Page size in a pool is an inference.** The call requires the address to be 64 KiB aligned, so pages
+  are read as 64 KiB. If the first launch shows pools whose implied sizes are nonsense, that is the one
+  number to change.
+
 ## What a Series S tells a title, and why the number is a visual one
 
 `XMemGetWorkingSetStatistics` is not diagnostics. A title budgets streaming, mip levels and

@@ -166,6 +166,66 @@ fn main() {
                 println!("ok    SetName took a UTF-16 name and passed it to the log");
             }
 
+            // Slot 15, GetDescriptorHandleIncrementSize. The console's four sizes, which are not PC's:
+            // a title lays out a heap by multiplying a count by this answer, so an answer that is
+            // merely plausible corrupts memory far from here instead of failing at the call.
+            // SAFETY: as above.
+            let increment: unsafe extern "win64" fn(*const c_void, u32) -> u32 =
+                unsafe { std::mem::transmute(table.add(15).read()) };
+            let sizes = [0u32, 1, 2, 3].map(|kind| unsafe { increment(device, kind) });
+            if sizes != [32, 16, 128, 128] {
+                println!("FAIL  descriptor handles came out {sizes:?}, not [32, 16, 128, 128]");
+                failures += 1;
+            } else {
+                println!("ok    descriptor handles are the console sizes: 32, 16, 128, 128");
+            }
+
+            // Slots 74 and 75, the page pools. The range is bookkeeping and is never dereferenced, so
+            // an address shaped like the title's is enough to drive them through the real table.
+            // SAFETY: as above.
+            let register: unsafe extern "win64" fn(*const c_void, u64, u32, *mut usize) -> i32 =
+                unsafe { std::mem::transmute(table.add(74).read()) };
+            // SAFETY: as above.
+            let give_back: unsafe extern "win64" fn(*const c_void, usize) -> i32 =
+                unsafe { std::mem::transmute(table.add(75).read()) };
+            let pool = 0x0000_0001_0000_0000u64;
+            let mut handle = 0usize;
+            if unsafe { register(device, pool, 2048, &mut handle) } != 0 || handle == 0 {
+                println!("FAIL  RegisterPagePool refused a 128 MiB pool, handle came back {handle}");
+                failures += 1;
+            } else {
+                println!("ok    RegisterPagePool took a 128 MiB pool as handle {handle}");
+                let mut ignored = 0usize;
+                let misaligned = unsafe { register(device, pool + 1, 8, &mut ignored) } == 0;
+                let empty = unsafe { register(device, pool, 0, &mut ignored) } == 0;
+                if misaligned || empty {
+                    println!("FAIL  RegisterPagePool accepted a pool it cannot be ({misaligned}, {empty})");
+                    failures += 1;
+                } else {
+                    println!("ok    a misaligned address and an empty pool are both refused");
+                }
+                if unsafe { give_back(device, handle) } != 0 {
+                    println!("FAIL  UnregisterPagePool refused the handle it had just given out");
+                    failures += 1;
+                } else if unsafe { give_back(device, handle) } == 0 {
+                    println!("FAIL  UnregisterPagePool released the same pool a second time");
+                    failures += 1;
+                } else {
+                    println!("ok    the pool is given back, and a second release is refused");
+                }
+            }
+
+            // Slot 37, GetDeviceRemovedReason: success, while nothing has gone wrong.
+            // SAFETY: as above.
+            let removed: unsafe extern "win64" fn(*const c_void) -> i32 =
+                unsafe { std::mem::transmute(table.add(37).read()) };
+            if unsafe { removed(device) } != 0 {
+                println!("FAIL  GetDeviceRemovedReason reported failure with nothing removed");
+                failures += 1;
+            } else {
+                println!("ok    GetDeviceRemovedReason says nothing has gone wrong, as far as we know");
+            }
+
             // Slot 133, CreateResourceAtAddress: refused, and that refusal is the design's to-do list.
             // A refusal must be an error code, never a device that half-works.
             // SAFETY: as above.
