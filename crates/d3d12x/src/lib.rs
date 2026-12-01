@@ -39,19 +39,32 @@
 //! does not do is pretend. A plausible pointer with the wrong table behind it is not a failure the
 //! title can report.
 //!
-//! # The refusal that is still a refusal
+//! # What is left of the root signature path
 //!
-//! `D3D12SerializeVersionedRootSignature` turns the console's root signature description into a
-//! bytecode blob a driver can consume. Well-bounded, and the wrong-bytes failure mode again: a
-//! near-miss is not an error but a root signature whose parameters are somebody else's, which surfaces
-//! three frames later as a draw reading the wrong constants. It sets the out pointer to null and
-//! returns `E_NOTIMPL`, which a title can cope with.
+//! `D3D12SerializeVersionedRootSignature` is still refused, but the reason has changed shape, and the difference
+//! is worth writing down because it changed what the work is. It used to be *we do not know the format*:
+//! Microsoft's serialized root signature appears in no header, which is why a working implementation of this
+//! title hands the description to the host's real `d3d12.dll` and never parses the bytes at all. There is no
+//! host `d3d12.dll` in a Linux-only layer, and the title imports **our** serializer — one of the three graphics
+//! entry points it asks for. So the blob is written by us and read by us, and the format is ours to choose.
 //!
-//! The consequence for a first frame is stated plainly, because it decides what is worth building
-//! next: without root signature translation there is no root signature, without a root signature the
-//! title cannot build a pipeline state, and without a pipeline state nothing is drawn. Root signature
-//! translation is the second-longest pole here; the longest is turning the console's shaders into
-//! something this card executes, and neither is in this module's control.
+//! That choice is made and recorded in `crates/device/src/root.rs`: a flat, fixed-stride container with the
+//! counts stated in its header and no pointers to fix up, parsed by a reader that refuses a container lying
+//! about its own length and identifies a foreign blob by its first four bytes rather than parsing it as ours.
+//! Nothing shipped disagrees with that freedom — neither the executable nor the upscaler that imports the
+//! deserializer contains a `RSG1` or `RSG2` fourcc, so no pre-baked blob is waiting for us.
+//!
+//! What remains is a bounded translation rather than an archaeology: read the public description structs at the
+//! offsets the header gives, write the container, hand back a blob. The failure mode is still the one to
+//! respect — a near-miss is not an error but a root signature whose parameters are somebody else's, surfacing
+//! three frames later as a draw reading the wrong constants — so the translation, when it lands, inherits the
+//! same rule the parser follows: refuse rather than guess.
+//!
+//! The consequence for a first frame, restated because it decides what to build next: the device hands out root
+//! signatures now (`CreateRootSignature`, slot 16), so the missing link is the serializer above it. Without that
+//! there is no root signature, without a root signature the title cannot build a pipeline state, and without a
+//! pipeline state nothing is drawn. The longest pole remains turning the console's shaders into something this
+//! card executes; this is the second-longest, and both are now measured in known work instead of unknown format.
 
 // The names are the API's, spelled as the title's import table spells them.
 #![allow(non_snake_case)]

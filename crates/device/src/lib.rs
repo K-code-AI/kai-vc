@@ -43,6 +43,7 @@ pub mod command_list;
 pub mod descriptors;
 pub mod fence;
 pub mod footprints;
+pub mod root;
 pub mod heap;
 pub mod queue;
 pub mod placements;
@@ -623,6 +624,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[12] = command_list::create_command_list as *const ();
     f[13] = check_feature_support as *const ();
     f[38] = footprints::copyable_footprints as *const ();
+    f[16] = root::create_root_signature as *const ();
     f[17] = descriptors::create_constant_buffer_view as *const ();
     f[18] = descriptors::create_shader_resource_view as *const ();
     f[19] = descriptors::create_unordered_access_view as *const ();
