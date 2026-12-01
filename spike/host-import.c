@@ -1,8 +1,13 @@
 /*
  * Can the card read a texture that lives in the title's own memory, through Wine?
  *
- *   x86_64-w64-mingw32-gcc -O2 -o spike/host-import.exe spike/host-import.c
- *   WINEPREFIX=/Data/Scarlet/foundation/.wine-probe WINEDEBUG=-all wine spike/host-import.exe
+ *   mkdir -p /tmp/vkhdr && cp -r /usr/include/vulkan /usr/include/vk_video /tmp/vkhdr/
+ *   x86_64-w64-mingw32-gcc -O2 -Wall -I/tmp/vkhdr -o /tmp/host-import.exe spike/host-import.c
+ *   WINEPREFIX=/Data/Scarlet/foundation/.wine-probe WINEDEBUG=-all wine /tmp/host-import.exe
+ *
+ * The headers go in their own directory on purpose. Pointing -I at /usr/include directly makes the
+ * Linux stdint.h win over MinGW's, and uintptr_t comes out two different widths in one translation
+ * unit. The Vulkan headers also expect vk_video/ beside them rather than under vulkan/.
  *
  * # The question, and why it is the last one that can invalidate the design
  *
