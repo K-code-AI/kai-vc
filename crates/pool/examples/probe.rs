@@ -29,7 +29,7 @@ fn dump(tag: &str, addr: usize, len: usize) {
 
 fn main() {
     println!("2 MB pages are {} bytes", HUGE);
-    let pool = Pool::map(
+    let mut pool = Pool::map(
         8 * HUGE,
         MapHint { at: None, force: false, huge: false },
     )

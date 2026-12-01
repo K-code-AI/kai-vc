@@ -146,9 +146,7 @@ impl Pool {
                 return Err(io::Error::last_os_error());
             }
             if got as usize != at {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "the kernel moved a fixed mapping",
+                return Err(io::Error::other("the kernel moved a fixed mapping",
                 ));
             }
             let pool = Pool {
@@ -273,7 +271,12 @@ impl Pool {
     }
 
     /// A window inside the pool, as the title would address it.
-    pub fn window(&self, at: usize, len: usize) -> Option<&mut [u8]> {
+    ///
+    /// Takes `&mut self`, which is not the signature a first draft had: handing a `&mut [u8]` out of
+    /// `&self` lets two callers hold overlapping mutable slices over the same mapping, which is
+    /// undefined whatever the mapping is. The card is given `host_pointer`, an address rather than a
+    /// slice, so nothing about sharing memory with the GPU needed the unsound shape.
+    pub fn window(&mut self, at: usize, len: usize) -> Option<&mut [u8]> {
         if at.checked_add(len)? > self.len {
             return None;
         }
@@ -346,7 +349,7 @@ mod tests {
 
     #[test]
     fn maps_reads_and_writes() {
-        let pool = Pool::map(4 * HUGE, MapHint::default()).expect("map");
+        let mut pool = Pool::map(4 * HUGE, MapHint::default()).expect("map");
         assert_eq!(pool.addr() % HUGE, 0, "the pool must be 2 MB aligned");
         assert_eq!(pool.len(), 4 * HUGE);
         let head = pool.window(0, 8).expect("head window");
@@ -386,7 +389,7 @@ mod tests {
 
     #[test]
     fn windows_are_bounds_checked() {
-        let pool = Pool::map(HUGE, MapHint::default()).expect("map");
+        let mut pool = Pool::map(HUGE, MapHint::default()).expect("map");
         assert!(pool.window(pool.len(), 1).is_none());
         assert!(pool.window(pool.len() - 4, 8).is_none());
         assert_eq!(pool.window(0, pool.len()).map(|w| w.len()), Some(HUGE));
@@ -396,7 +399,7 @@ mod tests {
     /// call worked, because a machine with THP set to `never` must still build and run - slower.
     #[test]
     fn promotion_is_reported_by_the_kernel() {
-        let pool = Pool::map(8 * HUGE, MapHint { huge: false, ..MapHint::default() })
+        let mut pool = Pool::map(8 * HUGE, MapHint { huge: false, ..MapHint::default() })
             .expect("map without promotion");
         pool.promote().expect("MADV_HUGEPAGE");
         pool.populate()

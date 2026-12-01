@@ -60,7 +60,7 @@ impl Scan {
 	/// Pages do not need to exist first: `WP_UNPOPULATED` lets the kernel mark absent pages too,
 	/// which is what keeps a 10 GB pool from having to be made resident merely to be watched.
 	pub fn new(addr: usize, len: usize, page: usize) -> io::Result<Scan> {
-		if page == 0 || !page.is_power_of_two() || addr % page != 0 || len == 0 {
+		if page == 0 || !page.is_power_of_two() || !addr.is_multiple_of(page) || len == 0 {
 			return Err(io::Error::from_raw_os_error(libc::EINVAL));
 		}
 		let len = len.next_multiple_of(page);

@@ -392,7 +392,7 @@ impl Image {
             .iter()
             .find(|s| s.covers(rva))
             .ok_or(Error::Unmapped(rva))?;
-        let inside = (rva - s.virtual_address) as u64;
+        let inside = rva - s.virtual_address;
         let start = s.raw_pointer + inside;
         if start >= self.bytes.len() as u64 {
             return Err(Error::Overrun {
@@ -622,7 +622,7 @@ mod tests {
         let opt = coff + 20;
         b[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // PE32+
         b[opt + 16..opt + 20].copy_from_slice(&0x10a0u32.to_le_bytes()); // address of entry
-        b[opt + 24..opt + 32].copy_from_slice(&0x14000_0000u64.to_le_bytes()); // image base
+        b[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // image base
         b[opt + 56..opt + 60].copy_from_slice(&0x6000u32.to_le_bytes()); // size of image
         b[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // console
         b[opt + 70..opt + 72].copy_from_slice(&0x0160u16.to_le_bytes()); // dynamic base, high VA
@@ -636,7 +636,7 @@ mod tests {
         // IMAGE_TLS_DIRECTORY64, file 0x6a0. Its three addresses are **virtual addresses** - the
         // format stores them with the image base already added - and the callback array pointer
         // is at +16, not +24, which is the array's own index field.
-        let base = 0x14000_0000u64;
+        let base = 0x1_4000_0000u64;
         b[0x6a0..0x6a8].copy_from_slice(&(base + 0x1000).to_le_bytes());
         b[0x6a8..0x6b0].copy_from_slice(&(base + 0x1200).to_le_bytes());
         b[0x6b0..0x6b8].copy_from_slice(&(base + 0x20c0).to_le_bytes());
@@ -675,6 +675,9 @@ mod tests {
     /// One section header, written at `at`. Virtual size and file size are passed separately
     /// because they differ routinely: a section with bytes in memory and none in the file is the
     /// case `read_at_rva` exists to refuse.
+    // The parameter list is the section-header layout, field for field; folding it into a struct
+    // would hide the correspondence this fixture exists to assert.
+    #[allow(clippy::too_many_arguments)]
     fn write_section(
         b: &mut [u8],
         at: usize,
@@ -701,8 +704,8 @@ mod tests {
     fn reads_the_headers() {
         let img = Image::parse(sample()).expect("the sample parses");
         assert_eq!(img.machine(), 0x8664);
-        assert_eq!(img.image_base(), 0x14000_0000);
-        assert_eq!(img.entry_point(), 0x14000_10a0);
+        assert_eq!(img.image_base(), 0x1_4000_0000);
+        assert_eq!(img.entry_point(), 0x1_4000_10a0);
         assert_eq!(img.subsystem_name(), "windows console");
         assert!(img.aslr());
         assert!(img.high_entropy_va());
@@ -737,9 +740,9 @@ mod tests {
     fn tls_callbacks_are_found_through_virtual_addresses() {
         let img = Image::parse(sample()).expect("the sample parses");
         let tls = img.tls().expect("the tls directory reads").expect("tls is present");
-        assert_eq!(tls.data_start, 0x14000_1000);
-        assert_eq!(tls.data_end, 0x14000_1200);
-        assert_eq!(tls.callbacks, vec![0x14000_10a0, 0x14000_11b0]);
+        assert_eq!(tls.data_start, 0x1_4000_1000);
+        assert_eq!(tls.data_end, 0x1_4000_1200);
+        assert_eq!(tls.callbacks, vec![0x1_4000_10a0, 0x1_4000_11b0]);
     }
 
     #[test]

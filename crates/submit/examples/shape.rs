@@ -22,7 +22,7 @@ const WRITTEN: u32 = 341;
 const FLUSHES: usize = 8;
 const FRAMES: usize = 300;
 
-fn median(v: &mut Vec<u64>) -> u64 {
+fn median(v: &mut [u64]) -> u64 {
     v.sort_unstable();
     v[v.len() / 2]
 }

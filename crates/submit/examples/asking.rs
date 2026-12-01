@@ -37,7 +37,7 @@ const FRAME_BUDGET_MS: f64 = 33.3;
 fn main() {
     let pool = match Pool::map(PAGES * HUGE, MapHint::default()) {
         Ok(p) => p,
-        Err(e) => return println!("host: cannot map {} MB: {e}", PAGES * HUGE / 1 << 20),
+        Err(e) => return println!("host: cannot map {} MB: {e}", PAGES * HUGE / (1 << 20)),
     };
     // Prefaulting is best effort: the watch's own check writes a byte, so a failure here
     // only means the first frame pays its faults.

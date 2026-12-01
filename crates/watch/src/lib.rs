@@ -148,7 +148,7 @@ impl Watch {
 	/// can only protect present pages, so this populates the range first. `MADV_POPULATE_WRITE`
 	/// does it in one call; where that is refused, the caller should have touched the range.
 	pub fn new(addr: usize, len: usize, page: usize) -> io::Result<Watch> {
-		if page == 0 || !page.is_power_of_two() || addr % page != 0 || len == 0 {
+		if page == 0 || !page.is_power_of_two() || !addr.is_multiple_of(page) || len == 0 {
 			return Err(io::Error::from_raw_os_error(libc::EINVAL));
 		}
 		let len = len.next_multiple_of(page);

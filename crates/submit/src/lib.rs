@@ -119,7 +119,7 @@ impl Tracker {
     /// What this submission must deal with: the items named since the last flush, and the disjoint
     /// spans covering them. Takes the list, so the next frame starts empty by construction.
     pub fn flush(&mut self) -> Flush {
-        let ids: Vec<u32> = self.dirty.drain(..).collect();
+        let ids: Vec<u32> = std::mem::take(&mut self.dirty);
         let mut spans: Vec<(u64, u64)> = ids
             .iter()
             .map(|&i| (self.items[i as usize].addr, self.items[i as usize].len))

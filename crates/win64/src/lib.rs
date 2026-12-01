@@ -98,9 +98,11 @@ impl Stub {
     /// Call the stub as a Linux-convention function taking nothing and returning an integer. Used
     /// for stubs that themselves switch conventions.
     ///
-    /// SAFETY: the caller guarantees the bytes at `entry()` are code for this machine that follows
-    /// the SysV convention for a zero-argument, integer-returning function, and does not touch
-    /// memory it does not own.
+    /// # Safety
+    ///
+    /// The caller guarantees the bytes at `entry()` are code for this machine that follows the SysV
+    /// convention for a zero-argument, integer-returning function, and does not touch memory it does
+    /// not own.
     pub unsafe fn call_sysv(&self) -> i64 {
         let f: unsafe extern "sysv64" fn() -> i64 = unsafe { std::mem::transmute(self.addr) };
         unsafe { f() }
@@ -108,7 +110,9 @@ impl Stub {
 
     /// Call the stub as a Microsoft x64 function taking four `i32`s and returning one.
     ///
-    /// SAFETY: as above, for the stated Microsoft signature.
+    /// # Safety
+    ///
+    /// As above, for the stated Microsoft signature.
     pub unsafe fn call_win64_i32x4(&self, a: i32, b: i32, c: i32, d: i32) -> i32 {
         let f: unsafe extern "win64" fn(i32, i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.addr) };

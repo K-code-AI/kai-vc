@@ -294,13 +294,13 @@ impl Residency {
 		// pages run together - so the last index seen is enough to avoid re-marking it.
 		let mut last = u32::MAX;
 		while at < end {
-			if let Some(index) = self.owner(at) {
-				if index != last {
-					let entry = &mut self.entries[index as usize];
-					entry.bound_age = 0;
-					entry.touched = true;
-					last = index;
-				}
+			// One condition, not two nested ones: a resource's pages run together, so the index seen
+			// last is the only one worth skipping.
+			if let Some(index) = self.owner(at).filter(|&i| i != last) {
+				let entry = &mut self.entries[index as usize];
+				entry.bound_age = 0;
+				entry.touched = true;
+				last = index;
 			}
 			at += page;
 		}

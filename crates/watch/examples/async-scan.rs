@@ -184,7 +184,7 @@ fn main() {
 				file.as_raw_fd(),
 				(&mut word as *mut u64).cast(),
 				8,
-				((pool.addr() + i * HUGE) / PAGE as usize) as i64 * 8,
+				(pool.addr().div_ceil(PAGE) + i * (HUGE / PAGE)) as i64 * 8,
 			)
 		};
 		if n == 8 && word & (1 << 63) != 0 && word & PM_UFFD_WP == 0 {
