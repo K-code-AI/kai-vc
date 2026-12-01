@@ -85,7 +85,19 @@ done
 
 # The census tool and the list of what the title binds.
 cargo build --offline -q -p pe --example bindings 2>/dev/null || true
-(cd "$ROOT" && cargo run --offline -q -p pe --example bindings -- "$TITLE") > "$STAGE/bindings.txt"
+BIN="$ROOT/target/debug/examples/bindings"
+# Not the executable alone. Every DLL the title ships is a binary that gets loaded, and its imports
+# have to resolve as well: the executable binds 587 functions across 68 DLLs, while every image
+# together binds 1,153 across 101. A gate over the exe alone leaves 566 bindings unchecked, and two
+# of them turned out to be ours — a DLL the title ships asking for XMemVirtualQuery and another
+# asking for D3D12CreateRootSignatureDeserializer.
+GAME="${TITLE%/*}"
+{
+  "$BIN" "$TITLE"
+  for image in "$GAME"/*.dll; do
+    "$BIN" "$image"
+  done
+} | sort -u > "$STAGE/bindings.txt"
 cp -f "$OUT/examples/bindings.exe" "$STAGE/bindings.exe" 2>/dev/null ||
   cp -f "$ROOT/target/$TARGET/release/examples/bindings.exe" "$STAGE/bindings.exe"
 
@@ -94,7 +106,7 @@ echo "census — every function the title binds, resolved from stage/ as the app
 cd "$STAGE"
 if WINEPREFIX="$PREFIX" WINEDEBUG=-all wine bindings.exe 'bindings.txt' 2>/dev/null; then
   echo
-  echo "every binding in the title's import table resolves against this stage"
+  echo "every binding in every image the title loads resolves against this stage"
 else
   echo
   echo "something above has no provider; the first launch would fail at load time"

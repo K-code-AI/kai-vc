@@ -295,6 +295,27 @@ Two things the table makes sharp rather than debatable:
   *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
   agree from opposite directions: the danger is not copying, it is copying something that changed.
 
+### What the short runs on disk do and do not say
+
+`/Data/Scarlet/kai/logs/` holds 43 runs from 2026-11-26 and 27, all **before the driver change to
+620.73.04** (they record 615.78.08), and all of them smoke tests rather than play sessions: 210 frame
+lines in total, most runs a few seconds at a menu. The play log the per-kind table above came from is
+still not on disk.
+
+What they establish, because it bounds the problem:
+
+- **At a menu the reference layer sits at the 30 fps cap with `preparing` at 0.5–1.1 ms** (median frame
+  33.3 ms, 4–28 draws). There is no fixed 60 ms floor in the layer. Everything bad is scene-driven
+  traffic, so the work is to remove traffic, not to shave a constant.
+- **In the frames that did real work** — the only three with 50+ draws, all cold — `copies + textures`
+  was **78–80% of `preparing`**, against the 65% (40.3 of 62.3) the busy-window table records. The two
+  agree in direction from independent data: most of `preparing` is the traffic the pool deletes.
+- Runs at 0.1 fps with thousands of ms a frame are **shader compilation**, and the log says so:
+  "dropped 2,603 without a host pipeline (735 being made)". A cold run is not a measurement of anything
+  except the compiler.
+
+Anyone re-deriving the per-kind table needs one fresh play session; nothing on disk can substitute.
+
 ## Limits, stated honestly
 
 - **Our unified memory is unified in address space, not in access speed.** The console's GPU reads its

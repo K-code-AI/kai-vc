@@ -258,8 +258,33 @@ Three things that look like blockers and are not:
 - **What is actually ours is seven**: `xmem` (12), `AcpHal` (9), `chad` (5), `xapu` (5), `d3d12_xs` (3),
   `xg_xs` (2), `XCRDAPI` (1).
 
-What the census does **not** say is whether any of it behaves correctly. It answers "will the loader get to
-`main`", which is the first question, not the first interesting one.
+### The executable is not the whole surface, and the first census knew it
+
+The 587 above is what **the executable** binds. Every DLL the title ships is also a binary that gets
+loaded, and its imports have to resolve too. Across all of them — the exe and the 24 DLLs beside it —
+the surface is **1,153 distinct bindings over 101 DLLs**, which is 566 more than the exe alone. The
+reference loader's own census, which walks images rather than one file, counted 995 over 93 at a point
+where the title's own console DLLs were not yet placed.
+
+Re-running the gate over the union turned up **two functions we do not provide**, both invisible to the
+exe-only check:
+
+| missing | who asks for it | what it is |
+| --- | --- | --- |
+| `xmem.dll!XMemVirtualQuery` | `XboxBvhBuilder.dll` | `(process, address, out) -> BOOL`, filling a `MEMORY_BASIC_INFORMATION` plus a `u64` flags word, a `u32` tag code and a 4-byte tag — 72 bytes |
+| `d3d12_xs.dll!D3D12CreateRootSignatureDeserializer` | `amd_fidelityfx_upscaler_xbox.dll` | a deserializer object over a serialized root-signature blob |
+
+The BVH builder's need is explained by the reference in one line worth keeping: every committed page
+reports **graphics** memory and no tag, "since all of it is GPU-reachable here (the title's BVH builder,
+the only caller, wants graphics memory)". That is true of our pool for the same reason, and it is the
+answer rather than a guess.
+
+`scripts/stage.sh` now censuses the union, so the gate says what it covers. Until those two exist it
+reports that a first launch would fail at load time, and it is right: a DLL the title ships would fail
+to bind, which is a load failure and not a degradation.
+
+What the census does **not** say is whether any of it behaves correctly. It answers "will the loader get
+to `main`", which is the first question, not the first interesting one.
 
 ## Streamed audio is Opus, and it can be decoded here, offline
 
