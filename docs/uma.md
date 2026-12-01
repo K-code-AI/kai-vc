@@ -435,6 +435,50 @@ Two things the table makes sharp rather than debatable:
   a refresh every 30 frames costs 1.34 ms a frame; the same promotion with those resources rewritten
   *every* frame costs 21.3 ms, and at 50% promoted 41.9 ms. The budget table and `crates/resident`
   agree from opposite directions: the danger is not copying, it is copying something that changed.
+### What importing someone else's memory does to them, and why we can answer it
+
+An import is not a passive view. Two consequences of it are recorded in the audit of the working layer, and
+neither appears in our notes until now, which is worth more than the agreement on increments:
+
+- **Pages an import holds cannot be freed or protected by their owner.** The audit's own route table lists
+  it against the in-place route without qualification: the title cannot free or protect them, and the
+  failure it produces is `ERROR_INVALID_PARAMETER` (87) — a generic rejection, arriving far from the call
+  that caused it.
+- **A protection change inside an import splits it.** Issue 1905 of the other project: one import covers
+  one committed run, a protection change lands inside it, and the range must be re-imported — which cost
+  that project roughly 1 GB re-imported with the card idle for a second. **And this title refreshes one
+  174 MB view about 20 times a frame.** If each refresh were a protection change inside an import, the
+  in-place design would trade 51 ms of copies for seconds of re-import, which is the opposite trade.
+
+**Why we are not stuck the same way.** The audit states this as a property of the route, but it is a
+property of *where the layer sits*. A console title does not change its memory's protection behind its own
+back — it says so, through the API it is built against. Of the thirteen names this title imports from the
+memory module, two are the ones that matter here: `XMemFree` (with `XMemFreeDefault` and
+`XMemFreePhysicalPages`), and `XMemMapPhysicalPages`, which is the call that *sets* protection on console
+physical pages. **We already export both.** So the layer sees every free and every protection change on
+console memory before the operating system does, in a call where it can tear the import down first and
+re-make it lazily afterwards, on the next sample rather than in the title's call.
+
+That is the whole answer, and it is only available because this is a console title rather than a PC one —
+the same interception that makes the pool possible makes it safe. It has one condition to verify rather than
+assume: that the title actually uses those calls for the ranges we import, and does not reach for raw
+`VirtualProtect`. Every `XMem*` call is logged, so the first ordinary launch says whether the ranges match;
+if a range we imported is protected by a route we do not see, that shows up as the title's own call failing
+with 87, which is the failure mode above, and we would know what it means.
+
+**Two numbers from the same audit that change the cache policy, not just the prose:**
+
+- The title's own code touches **2.5 to 5.5 %** of declared pages a frame — about 65 of 1,900 — with more
+  writes than reads, and three code sites account for half of them. The *layer's* reads touch **30 to 44 %**,
+  almost all through `copy_mapped`. So the thing making pages hot is the layer copying, not the title
+  writing: a policy tuned on "which pages does the title touch" would tune the wrong actor, and the fix is
+  the copy's absence rather than a better guess about it.
+- A census of the other title found about **96 % of the card's stores overwritten before any CPU read them**.
+  Readback is therefore waste by default, and our readback-on-demand should stay closed unless the title's
+  code actually reads — which is the 2.5 to 5.5 % above, not the 96 %. The granularity waste goes the same
+  way: that layer fetches 98 MB to put 16 MB, because a landing piece is 64 KiB whatever the write was;
+  sampling in place has no piece to round up.
+
 
 ### What the short runs on disk do and do not say
 
