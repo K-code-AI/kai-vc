@@ -10,6 +10,8 @@
 //! card bound, the pages the watch says were written - and the host never asks the whole table a
 //! question. `end_frame` costs what the frame did, not what exists.
 
+pub mod backing;
+
 use std::io;
 use std::time::{Duration, Instant};
 

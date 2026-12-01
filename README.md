@@ -70,7 +70,7 @@ Nine crates, each tested, each with its measurements in `docs/uma.md`:
 | `crates/win64` | the Microsoft x64 calling convention proven against this compiler in both directions, with hand-written machine code as the other side — and the rule it found: **a panic across a foreign ABI cannot unwind, so no export may ever panic** |
 | `crates/pe` | the title's image read without running it: headers, sections, imports, TLS — **68 DLLs and 587 functions, of which 7 modules and 37 functions are ours to write**, `xmem.dll`'s twelve being the whole unified-memory surface |
 | `crates/xmem` | the twelve `xmem.dll` entry points, exported `extern "win64"` and checked name-for-name against the title's import table, over a ledger that reports the **title's** memory and never our process's — a title told it is over budget stops streaming detail in. Allocation goes through a `Backing` the loader installs, so nothing is invented before the pool exists |
-| `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing` |
+| `crates/host` | the frame: pool, watch and residency together, with the host's own cost printed every frame — **median 127 µs, 0.38% of a 30 fps frame**, against the reference layer's 62 ms of `preparing`. Also where `xmem`'s `Backing` is implemented over the pool, so the title's allocations land in real huge-backed memory |
 
 The architecture question is answered: **we can own the memory, the card samples our RAM correctly,
 linear tiling is free with no padding, and watching the pool is affordable at 2 MB granularity.**

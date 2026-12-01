@@ -8,4 +8,5 @@ description = "The frame: pool, watch and residency in one place, with the host'
 [dependencies]
 pool = { path = "../pool" }
 resident = { path = "../resident" }
+xmem = { path = "../xmem" }
 watch = { path = "../watch" }
