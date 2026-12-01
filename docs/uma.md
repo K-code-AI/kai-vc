@@ -831,6 +831,47 @@ yet measured how much of it the title tolerates being read where it lies. That i
 render, and it needs a finer split than these three names: "buffer copies" lumps constants, vertex streams,
 meshlets and streaming uploads into one number, and they have different lives.
 
+## The vertex path over host memory, proven
+
+The big row in the table above is buffer copies, and buffers are not images: vertex fetch, index fetch and
+constant reads are a different path through the hardware. `spike/host-buffer.c` closes that gap. One 64 MiB
+host allocation, imported once, holding six resources at offsets — a 64x64 `R32_UINT` LINEAR output image, a
+vertex buffer of 4096 x {float2, uint}, an index buffer shuffled so the walk order proves the index path, a
+uniform buffer, a storage buffer of 4096 uint, and a 32 MiB scan buffer — and three frames in which the CPU
+rewrites every one of them and does nothing else: no flush, no copy, no barrier, no transition. All 4096 pixels
+match what C computed, **native and under Wine**. Points rather than triangles, and `flat` rather than
+interpolated, so which vertex lands on which pixel is arithmetic instead of a question about the rasteriser.
+
+**The number that matters:** reading a 32 MiB host-backed storage buffer straight through a compute dispatch
+cost **1.82 ms best of 7 = 17.2 GiB/s** native, **2.44 ms = 12.8 GiB/s** under Wine, and 12.0–17.2 GiB/s across
+runs. With this agent awake those are floors. The copy path they replace is **1.79 GB/s** — so the card consumes
+CPU-written buffers somewhere between seven and ten times faster than the layer used to push them, which is what
+turns "delete the copies" from a memory argument into a frame-time one.
+
+**Three ways this spike is more correct than the ones before it**, all found by running it under
+`VK_LAYER_KHRONOS_validation`, which the earlier spikes were not:
+
+- A resource bound to imported host memory must declare it: `VkExternalMemoryImageCreateInfo` /
+  `VkExternalMemoryBufferCreateInfo` with the host-allocation handle type (VUID-vkBindImageMemory-memory-02989,
+  VUID-vkBindBufferMemory-memory-02985). `host-frame.c` and `host-write-image.c` skip this and NVIDIA let them;
+  that is tolerated, not legal, and a driver that checked would break the design's foundation.
+- `initialLayout` may not be `GENERAL` — only `UNDEFINED`, `PREINITIALIZED` or the newer
+  `ZERO_INITIALIZED_EXT` (VUID-VkImageCreateInfo-initialLayout-00993). The transition to `GENERAL` belongs in a
+  barrier, and now has one.
+- `vkGetMemoryHostPointerPropertiesEXT` takes a **`VkDevice`**, not a physical device, so the memory type can
+  only be chosen after the device exists.
+
+**Two things the card taught rather than confirmed.** `std140` on a buffer with a scalar array pads each element
+to a 16-byte stride, so `table[id]` read `table[4 * id]` against my CPU layout — `spirv-dis` showed
+`ArrayStride 16`, the driver was right and my expectation was wrong; buffers want `std430`. And with a
+positive-height viewport, `gl_FragCoord.y` came out mirrored against the way the points were placed: vertex
+1216, computed at (0,0), wrote linear index 4032 = (0,63), and 3650 from (10,1) to (10,62). The spike now
+follows the measured convention and says so where it does it.
+
+Also measured: `minImportedHostPointerAlignment` is **4096 B** on this driver, not 2 MiB — the driver asks only
+for page alignment of the pointer we hand it. Huge pages remain our own business (they are what keeps the watch
+cheap), not an import requirement.
+
 ## Open
 
 1. **Scale and shape, not mechanism.** The memory mechanism is now demonstrated end to end —
