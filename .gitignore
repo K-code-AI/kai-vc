@@ -12,3 +12,4 @@ spike/*
 !spike/*.c
 !spike/*.comp
 !spike/*.py
+.wine-probe/

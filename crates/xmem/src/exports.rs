@@ -186,6 +186,11 @@ type Shared = Mutex<State<Box<dyn Backing + Send>>>;
 
 static STATE: OnceLock<Shared> = OnceLock::new();
 
+/// The state the DLL uses when nothing was installed for it. Separate from `STATE` so an explicit
+/// install always wins, and so "nothing has been installed" keeps its meaning on the Linux side.
+#[cfg(all(windows, feature = "dll"))]
+static DEFAULT: OnceLock<Shared> = OnceLock::new();
+
 /// Install the state the exports serve, once. A second call is refused rather than swapping out a
 /// pool that memory is live in.
 pub fn install(ledger: Ledger, backing: Box<dyn Backing + Send>) -> bool {
@@ -200,7 +205,45 @@ pub fn install_nothing(ledger: Ledger) -> bool {
 }
 
 fn state() -> Option<&'static Shared> {
-    STATE.get()
+    if let Some(s) = STATE.get() {
+        return Some(s);
+    }
+    // On Windows there is nobody to call `install`: the layer is a DLL the title loads, and the
+    // process that loads it is the title's own. So the state puts itself up on first use, with the
+    // limits read out of the environment.
+    //
+    // This replaced a `DllMain`, which is the right place in principle and does not happen here: the
+    // probe under Wine showed every name resolving and then reporting a limit of zero, because the
+    // MSVC CRT we link against starts at `_DllMainCRTStartup` and never calls a `DllMain` we export.
+    // A lazy `OnceLock` cannot be missed, cannot be called out of order, and does not allocate under
+    // the loader lock.
+    #[cfg(all(windows, feature = "dll"))]
+    {
+        Some(DEFAULT.get_or_init(|| {
+            Mutex::new(State::new(
+                Ledger::new(limit_bytes("XMEM_TITLE_LIMIT_MB", 13_824),
+                            limit_bytes("XMEM_GPU_LIMIT_MB", 6_144)),
+                Box::new(crate::windows::VirtualBacking::new()),
+            ))
+        }))
+    }
+    #[cfg(not(all(windows, feature = "dll")))]
+    None
+}
+
+/// The limits the title is told, in bytes, from the environment with a working default.
+///
+/// Not a hidden constant, because this number changes how the game *looks*: a title told it is over
+/// budget stops streaming in distant detail, which reads as a rendering bug rather than a memory one.
+/// The authoritative number comes from the loader, which knows the console profile the title was
+/// built for; until then this says out loud what it assumed.
+pub fn limit_bytes(name: &str, default_mb: usize) -> usize {
+    let mb = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default_mb);
+    mb.saturating_mul(1 << 20)
 }
 
 /// Take the lock without ever panicking on poison.

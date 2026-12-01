@@ -39,6 +39,11 @@ use std::fmt;
 /// write-watch already have, arriving as an API rule rather than a performance note.
 pub mod exports;
 
+// The Windows half of the same crate: a backing that asks the operating system for memory and the
+// `DllMain` that installs it. Nothing in the Linux build sees it.
+#[cfg(all(windows, feature = "dll"))]
+mod windows;
+
 pub const HUGE: usize = 2 << 20;
 
 /// The structure the title reads, in the oldest layout we know of. Newer titles pass other values

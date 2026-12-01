@@ -164,6 +164,35 @@ Two conclusions that survive any rewrite:
   commit as used — so in a long run nothing reads as available — and it asked **0 times in
   27 minutes**. It asks at boot and near a crash. Do not build a scheme on it.
 
+## Running our own Windows code here, which is not the title and is allowed
+
+`crates/xmem` builds as a Windows DLL and there is a probe for it that never touches the title:
+
+```sh
+PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
+    --target x86_64-pc-windows-msvc -p xmem --features dll --lib --examples
+WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
+    target/x86_64-pc-windows-msvc/release/examples/probe.exe
+```
+
+Sixteen checks: the DLL loads, all twelve names resolve, the working set reads back the limits the
+title will be told, tools memory reads unavailable, and `XMemAllocDefault` returns a **2 MB aligned**
+address with both ends of it holding what was written — which is the only check in the list that cannot
+be satisfied by a stub. Use a private `WINEPREFIX`, not the owner's.
+
+Three things learned by running it, each of which wasted a round until it was written down:
+
+- **A `DllMain` exported from a Rust cdylib is not called.** The first version installed the state at
+  `DLL_PROCESS_ATTACH`; the probe resolved every name and then reported a working-set limit of zero,
+  because the CRT enters at `_DllMainCRTStartup` and never calls a `DllMain` the DLL exports. The state
+  installs itself on first use now, which cannot be missed.
+- **`--example` does not rebuild the DLL.** The example links the rlib; the cdylib is only built when
+  the lib target is in the build, so `--example probe` left the previous `xmem.dll` in place and every
+  re-run faithfully tested the old file. Ask for `--lib --examples`.
+- Rust's MSVC CRT needs no Windows SDK at run time here: Wine 11 runs the image as built, and
+  `VirtualAlloc` through it behaves — the aligned-window-inside-a-reservation trick lands on 2 MB.
+
+
 ## What the NVIDIA unified-memory layer measured, on a card that is not ours
 
 `/Data/Scarlet/sources/VIctory-xmem-nvidia`. The same title, the same idea, on NVIDIA's closed driver —
