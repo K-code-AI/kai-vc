@@ -51,74 +51,21 @@ pub type HResult = i32;
 const S_OK: HResult = 0;
 const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
 const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
-/// `DXGI_ERROR_UNSUPPORTED`, for a refusal that is about the interface rather than the arguments.
-const UNSUPPORTED: HResult = 0x887A_0004_u32 as i32;
 
-/// A COM interface identifier.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Iid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
+/// A COM interface identifier. The device crate owns the graphics ones; this is the same sixteen bytes
+/// the rest of COM uses.
+pub use kaicom::Iid;
 
-const _: () = assert!(std::mem::size_of::<Iid>() == 16);
+/// The device identifiers and the level lookup, from the crate that answers them.
+pub use device::{DEVICE_LEVELS, IID_DEVICE, level_of as device_level};
 
-const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Iid {
-    Iid {
-        data1,
-        data2,
-        data3,
-        data4,
-    }
-}
-
-/// `ID3D12Device`, the same identifier as on PC. Titles also import it as data in some builds; this
-/// title does not.
-pub const IID_DEVICE: Iid = guid(
-    0x1898_19f1,
-    0x1db6,
-    0x4b57,
-    [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
-);
-
-/// The device levels, `ID3D12Device1` through `ID3D12Device8` and then `ID3D12Device11` last. The
-/// console's D3D12 goes up to 11, and which one the title asks to be created as is the only visible
-/// sign of how big its vtables are.
-pub const DEVICE_LEVELS: [Iid; 9] = [
-    guid(0x77ac_ce80, 0x638e, 0x4e65, [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e]),
-    guid(0x30ba_a41e, 0xb15b, 0x475c, [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28]),
-    guid(0x81da_dc15, 0x2bad, 0x4392, [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98]),
-    guid(0xe865_df17, 0xa9ee, 0x46f9, [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5]),
-    guid(0x8b4f_173b, 0x2fea, 0x4b80, [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d]),
-    guid(0xc70b_221b, 0x40e4, 0x4a17, [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc]),
-    guid(0x5c01_4b53, 0x68a1, 0x4b9b, [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b]),
-    guid(0x728f_1fa2, 0xea11, 0x4a9f, [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9]),
-    guid(0x5405_c344, 0xd457, 0x444e, [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39]),
-];
-
-/// Which device level an identifier names: `0` for the base interface, `1`..`8`, and `11` for the last
-/// entry, which is not `9` — the console table skips 9 and 10.
-pub fn device_level(iid: &Iid) -> Option<u32> {
-    if *iid == IID_DEVICE {
-        return Some(0);
-    }
-    match DEVICE_LEVELS.iter().position(|l| l == iid) {
-        // The ninth entry is `ID3D12Device11`, not `ID3D12Device9`. See `newer_layouts`.
-        Some(8) => Some(11),
-        Some(index) => Some(index as u32 + 1),
-        None => None,
-    }
-}
-
-/// Set when the title creates its device as `ID3D12Device11`, which means its command lists and queues
-/// carry the newer layouts too. Recorded rather than acted on today, because nothing is created yet;
-/// it is the kind of fact that must be noticed at creation and kept for the rest of the process.
+/// Set when the title creates its device as `ID3D12Device11`: its command lists and queues then carry
+/// the newer layouts too. Recorded at creation and kept for the life of the process, because the
+/// creation interface is the only visible sign of it — there is no later call that says which tables a
+/// title was compiled against.
 static NEWER_LAYOUTS: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title's device was asked for as level 11.
+/// Whether the title asked for its device as level 11.
 pub fn newer_layouts() -> bool {
     NEWER_LAYOUTS.load(Ordering::Relaxed)
 }
@@ -215,12 +162,14 @@ pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(config: *mut VirtualMe
     S_OK
 }
 
-/// `D3D12XboxCreateDevice(adapter, parameters, iid, out)` — refused. See the module comment for why
-/// forwarding to the host is not available and what has to be built instead.
+/// `D3D12XboxCreateDevice(adapter, parameters, iid, out)` — hands out **our** device object.
 ///
-/// It still reads what it was given and says so, because the version and the requested level are the
-/// two facts the eventual implementation has to branch on, and the log line is how we learn whether
-/// this title asks for level 11 like the one we can read about or for something else.
+/// It does not forward to the host's `D3D12CreateDevice`, for the reason in the module comment: the
+/// title's vtable is the console's, and a host pointer would mean slot 3 is not the method slot 3 means
+/// to it. What it hands back today answers the object methods, `GetNodeCount`, `SetName` and
+/// `CheckFeatureSupport`, and refuses every other slot **by name** — which is the point. The first time
+/// this title creates a device, the log becomes a list of the device methods it actually calls, in the
+/// order it calls them, and that list is what the next hundred slots get built against.
 ///
 /// # Safety
 ///
@@ -233,27 +182,25 @@ pub unsafe extern "win64" fn D3D12XboxCreateDevice(
     out: *mut *mut c_void,
 ) -> HResult {
     let _ = adapter;
-    if parameters.is_null() || iid.is_null() {
+    if parameters.is_null() || iid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: both checked non-null above.
-    let (version, level) = unsafe { (parameters.read(), device_level(&*iid)) };
+    // SAFETY: all three checked non-null above.
+    let (version, level) = unsafe { (parameters.read(), device_level(iid)) };
     if level == Some(11) {
         NEWER_LAYOUTS.store(true, Ordering::Relaxed);
     }
-    if !out.is_null() {
-        // SAFETY: checked non-null; a refusal must not leave a plausible pointer behind.
-        unsafe { *out = std::ptr::null_mut() };
-    }
     say_once(&format!(
-        "device request, version {version:#x}, {} — refused; the console device object is not built",
+        "device request, version {version:#x}, {}",
         match level {
             None => "an unknown interface".to_string(),
             Some(0) => "ID3D12Device".to_string(),
             Some(n) => format!("level {n}"),
         }
     ));
-    UNSUPPORTED
+    // SAFETY: the caller's contract on `iid` and `out`; `out` is a slot for one pointer either way,
+    // and `device::create` nulls it when it refuses.
+    unsafe { device::create(iid, out.cast()) }
 }
 
 /// `D3D12SerializeVersionedRootSignature(desc, out, out_error)` — refused, for the reason in the
@@ -312,35 +259,56 @@ mod tests {
 
     #[test]
     fn the_base_device_interface_is_recognised_as_level_zero() {
-        assert_eq!(device_level(&IID_DEVICE), Some(0));
+        // SAFETY: identifiers on the stack.
+        assert_eq!(unsafe { device_level(&IID_DEVICE) }, Some(0));
     }
 
     #[test]
     fn the_ninth_entry_is_device_11_and_not_device_9() {
         // The console table skips 9 and 10; reading the index as the level would name it wrong and
         // then apply the older layouts to a title that needs the newer ones.
-        assert_eq!(device_level(&DEVICE_LEVELS[8]), Some(11));
-        assert_eq!(device_level(&DEVICE_LEVELS[0]), Some(1));
-        assert_eq!(device_level(&DEVICE_LEVELS[7]), Some(8));
+        // SAFETY: identifiers on the stack.
+        assert_eq!(unsafe { device_level(&DEVICE_LEVELS[8]) }, Some(11));
+        // SAFETY: as above.
+        assert_eq!(unsafe { device_level(&DEVICE_LEVELS[0]) }, Some(1));
+        // SAFETY: as above.
+        assert_eq!(unsafe { device_level(&DEVICE_LEVELS[7]) }, Some(8));
     }
 
     #[test]
     fn an_unknown_interface_is_not_a_device() {
-        let other = guid(0xdead_beef, 0x0001, 0x0002, [0; 8]);
-        assert_eq!(device_level(&other), None);
+        let other = kaicom::guid(0xdead_beef, 0x0001, 0x0002, [0; 8]);
+        // SAFETY: an identifier on the stack.
+        assert_eq!(unsafe { device_level(&other) }, None);
     }
 
     #[test]
-    fn a_device_request_refuses_and_leaves_no_plausible_pointer() {
+    fn a_device_request_hands_back_the_device_and_the_right_level_flag() {
         let params = [0x0002_0004u32, 0, 0, 0];
         let mut p: *mut c_void = std::ptr::without_provenance_mut(0x1);
         // SAFETY: our own memory throughout.
         let hr = unsafe {
             D3D12XboxCreateDevice(std::ptr::null(), params.as_ptr(), &DEVICE_LEVELS[8], &mut p)
         };
-        assert_eq!(hr, UNSUPPORTED);
-        assert!(p.is_null());
+        assert_eq!(hr, S_OK);
+        assert!(!p.is_null(), "the title has a device now");
+        assert_eq!(
+            p,
+            std::ptr::from_ref(&device::DEVICE).cast_mut().cast::<c_void>(),
+            "and it is our device, not a host one"
+        );
         assert!(newer_layouts(), "asking as level 11 is the sign the newer layouts apply");
+    }
+
+    #[test]
+    fn a_request_for_an_unknown_interface_gets_null_and_no_device() {
+        let params = [0x0002_0004u32];
+        let other = kaicom::guid(0xdead_beef, 0x0001, 0x0002, [0; 8]);
+        let mut p: *mut c_void = std::ptr::without_provenance_mut(0x1);
+        // SAFETY: our own memory.
+        let hr = unsafe { D3D12XboxCreateDevice(std::ptr::null(), params.as_ptr(), &other, &mut p) };
+        assert_eq!(hr, kaicom::E_NOINTERFACE);
+        assert!(p.is_null(), "a refusal must not leave a plausible device behind");
     }
 
     #[test]

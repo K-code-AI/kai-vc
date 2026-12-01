@@ -55,6 +55,9 @@ pub const E_OUTOFMEMORY: HResult = 0x8007_000E_u32 as i32;
 pub const DXGI_NOT_FOUND: HResult = 0x887A_0002_u32 as i32;
 /// …and when a caller's buffer is smaller than the data.
 pub const DXGI_MORE_DATA: HResult = 0x887A_0003_u32 as i32;
+/// …and the answer to "this interface, this feature, not on this hardware". The device's refusals use
+/// it, which is what DXGI says for a thing it was never built to do.
+pub const DXGI_UNSUPPORTED: HResult = 0x887A_0004_u32 as i32;
 /// A host GPU gone from under us. Distinct from a bug: the layer's answer is to end the run the way
 /// a console ends a title, not to keep drawing on a dead device.
 pub const DXGI_DEVICE_REMOVED: HResult = 0x887A_0005_u32 as i32;
@@ -151,6 +154,14 @@ impl Header {
         self.refs.load(Ordering::Acquire)
     }
 
+}
+
+/// A header prints as the two things anyone reading a log wants: which table it is, and how many
+/// references the title holds.
+impl std::fmt::Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "com object {:p}, {} refs", self.table, self.refs())
+    }
 }
 
 /// `IUnknown::AddRef`.

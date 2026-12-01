@@ -1,0 +1,472 @@
+//! The device object: the thing the title talks to once it has one, and the reason `d3d12_xs` cannot
+//! simply hand over a host `ID3D12Device`.
+//!
+//! # What this object is
+//!
+//! A console `ID3D12Device` is a table of **160 slots**. The title reads the pointer out of the object,
+//! adds eight times the slot number, and calls what it finds. Slots 0 to 6 are the object methods every
+//! D3D12 interface starts with; 7 upward are the device's own, and the console's numbering is not the
+//! PC's — the console carries its own methods (`CreateCommandQueueX`, `RegisterPagePool`,
+//! `CreateResourceAtAddress`, frame pacing) inside the same table.
+//!
+//! # The strategy in one sentence
+//!
+//! Answer what we can honour, and refuse everything else **by name**, so that the first ordinary log
+//! says which slots the title actually calls, in what order, with what arguments — instead of us
+//! guessing the order from a header file and finding out at the third crash.
+//!
+//! That matters more than it sounds. Nobody has the console's D3D12 headers. The slot map below was
+//! assembled by watching a title call, and every entry in it that is not a PC method is a name someone
+//! inferred. So the map is a hypothesis we can improve, and the refusals are how it gets improved: a
+//! refusal that names its slot is a measurement.
+//!
+//! # Two slots worth pointing at
+//!
+//! **Slot 133, `CreateResourceAtAddress`.** The title asks for a resource *at an address it chose*. On a
+//! console that is the GPU's own address space, which the title and the CPU share. On this layer a
+//! graphics address is already a CPU address in the pool — which is exactly what `D3D12ConfigureVirtualMemoryX`
+//! tells the title — so this slot is where the two halves of the design meet. It is refused today, and it
+//! is the first thing in this table that our memory design can serve better than an emulated console
+//! address space would.
+//!
+//! **Slots 78 to 81, frame pacing.** The console tells the driver when a frame is meant to be seen. That
+//! is where a steady 30 fps is decided or lost, and it is why the acceptance target says *as rendered,
+//! not frame-generated*: whatever we answer here must be the frame's real timing, not a promise.
+//!
+//! # The rule
+//!
+//! Nothing here may panic: the caller is Windows, and a panic that cannot unwind through it aborts the
+//! title's process. Unmapped slots do not even read their arguments — see [`missing`].
+
+use kaicom::{self as com, Header, HResult, Iid, Table};
+
+/// The console device's slot count. `Table<N>` carries it so a table one method short is a definition
+/// error rather than a wild call.
+const SLOTS: usize = 160;
+
+/// The device interface identifiers, and the level an identifier names.
+///
+/// The console goes to `ID3D12Device11`, and its table skips 9 and 10, which is why the ninth entry is
+/// level 11 rather than level 9: reading the index as the level would name the object wrong and then
+/// apply the older layouts to a title that needs the newer ones.
+pub const IID_DEVICE: Iid = com::guid(
+    0x1898_19f1,
+    0x1db6,
+    0x4b57,
+    [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+);
+
+pub const DEVICE_LEVELS: [Iid; 9] = [
+    com::guid(0x77ac_ce80, 0x638e, 0x4e65, [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e]),
+    com::guid(0x30ba_a41e, 0xb15b, 0x475c, [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28]),
+    com::guid(0x81da_dc15, 0x2bad, 0x4392, [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98]),
+    com::guid(0xe865_df17, 0xa9ee, 0x46f9, [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5]),
+    com::guid(0x8b4f_173b, 0x2fea, 0x4b80, [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d]),
+    com::guid(0xc70b_221b, 0x40e4, 0x4a17, [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc]),
+    com::guid(0x5c01_4b53, 0x68a1, 0x4b9b, [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b]),
+    com::guid(0x728f_1fa2, 0xea11, 0x4a9f, [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9]),
+    com::guid(0x5405_c344, 0xd457, 0x444e, [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39]),
+];
+
+/// Whether the device hands itself out for this identifier: its own, `IUnknown`, or any level.
+///
+/// The base identifier is listed alongside the levels rather than treated as one of them, because it is
+/// not: `ID3D12Device` and `ID3D12Device1` are different tables. Leaving it out — which is what the
+/// first draft did, and the test caught it — makes the most common query of all answer `E_NOINTERFACE`,
+/// and a title reacts to that by deciding the device is not a device.
+fn answers(iid: &Iid) -> bool {
+    *iid == IID_DEVICE || *iid == com::IID_UNKNOWN || DEVICE_LEVELS.contains(iid)
+}
+
+/// Which device level an identifier names: `0` for the base interface, `1` to `8`, and `11`.
+///
+/// `None` for both a null identifier and one that is not a device: callers only ever ask "is this a
+/// device, and which level", and a title that asked for something else is refused the same way either
+/// way.
+///
+/// # Safety
+///
+/// `iid` must be null or point at 16 readable bytes.
+pub unsafe fn level_of(iid: *const Iid) -> Option<u32> {
+    // SAFETY: the caller's contract; each read is 16 bytes.
+    unsafe { iid.as_ref() }.and_then(|i| {
+        if *i == IID_DEVICE {
+            return Some(0);
+        }
+        DEVICE_LEVELS
+            .iter()
+            .position(|l| l == i)
+            .map(|index| if index == 8 { 11 } else { index as u32 + 1 })
+    })
+}
+
+/// What a slot is called, as far as anyone knows.
+///
+/// The names are not from a header. Slots 0 to 6 are PC D3D12's object methods; the rest come from
+/// watching a title call this table and matching what each argument list did. `frame pacing`,
+/// `register page pool` and `create resource at address` are console-only entries in the same shape.
+pub fn slot_name(slot: usize) -> &'static str {
+    match slot {
+        0 => "QueryInterface",
+        1 => "AddRef",
+        2 => "Release",
+        3 => "GetPrivateData",
+        4 => "SetPrivateData",
+        5 => "GetPrivateDataInterface",
+        6 => "SetName",
+        7 => "GetNodeCount",
+        8 => "CreateCommandQueue",
+        9 => "CreateCommandAllocator",
+        10 => "CreateGraphicsPipelineState",
+        11 => "CreateComputePipelineState",
+        12 => "CreateCommandList",
+        13 => "CheckFeatureSupport",
+        14 => "CreateDescriptorHeap",
+        15 => "GetDescriptorHandleIncrementSize",
+        16 => "CreateRootSignature",
+        17 => "CreateConstantBufferView",
+        18 => "CreateShaderResourceView",
+        19 => "CreateUnorderedAccessView",
+        20 => "CreateRenderTargetView",
+        21 => "CreateDepthStencilView",
+        22 => "CreateSampler",
+        23 => "CopyDescriptors",
+        24 => "CopyDescriptorsSimple",
+        25 => "GetResourceAllocationInfo",
+        26 => "GetCustomHeapProperties",
+        27 => "CreateCommittedResource",
+        28 => "CreateHeap",
+        29 => "CreatePlacedResource",
+        36 => "CreateFence",
+        37 => "GetDeviceRemovedReason",
+        38 => "GetCopyableFootprints",
+        39 => "CreateQuery",
+        41 => "CreatePipelineState",
+        48 => "CreateCommandQueueX",
+        61 => "CreateSamplerX",
+        62 => "CreateComputePipelineStateX",
+        69 => "SetDebugFilter",
+        70 => "CreatePlacedShaderResourceView",
+        71 => "CreatePlacedUnorderedAccessView",
+        73 => "CreateCommandListX",
+        74 => "RegisterPagePool",
+        75 => "UnregisterPagePool",
+        76 => "CreateCommittedResourceX",
+        78 => "SetFrameInterval",
+        79 => "ScheduleFrame",
+        80 => "WaitFrame",
+        81 => "GetFrameStatistics",
+        86 => "CreatePipelineStateFromStream",
+        108 => "GetResourceAllocationInfo2",
+        127 => "CreateCommittedResource3",
+        133 => "CreateResourceAtAddress",
+        _ => "unnamed",
+    }
+}
+
+/// The refusal every unmapped slot returns.
+///
+/// It takes one argument and reads nothing else. That is deliberate and it is safe on this ABI: the
+/// caller passes the rest in registers and cleans up after itself, so a callee that ignores them leaves
+/// the machine in exactly the state it expects. Reading them would be the unsafe choice, because an
+/// unmapped slot does not know whether the pointer its caller passed is a descriptor or a name.
+///
+/// Logging which slot was hit is the point of the function. One line per slot per process, because a
+/// title that calls an unmapped slot every frame would otherwise bury the log in it, and the count is
+/// not what we are after — the identity is.
+///
+/// # Safety
+///
+/// `this` must be one of our objects. Nothing else is read.
+unsafe extern "system" fn missing<const SLOT: usize>(this: *const Header) -> HResult {
+    let _ = this;
+    // 160 bits in three words, so the "have we said this one" test is an atomic or rather than a lock
+    // on a path the title may take hundreds of times a frame.
+    static SEEN: [std::sync::atomic::AtomicU64; 3] = [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ];
+    let word = SLOT / 64;
+    let bit = 1u64 << (SLOT % 64);
+    // SAFETY: `word` is bounded by 160 slots over three words.
+    let first = SEEN[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0;
+    if first {
+        println!(
+            "device: slot {slot} ({offset:#05x}) {} refused — not implemented yet",
+            slot_name(SLOT),
+            slot = SLOT,
+            offset = SLOT * 8
+        );
+    }
+    com::DXGI_UNSUPPORTED
+}
+
+/// Slot 7. One card, one node.
+pub extern "system" fn node_count(_this: *const Header) -> u32 {
+    1
+}
+
+/// Slot 6. The title's own debug name for an object, which is the cheapest useful information there is:
+/// it says what a resource *is*, in the title's words, at the moment it is created.
+///
+/// # Safety
+///
+/// `name` must be null or a NUL-terminated UTF-16 string.
+pub unsafe extern "system" fn set_name(_this: *const Header, name: *const u16) -> HResult {
+    if name.is_null() {
+        return com::S_OK;
+    }
+    // SAFETY: the contract says the string is terminated; the scan stops at the terminator and is
+    // bounded so a title that forgets to terminate cannot walk the whole address space.
+    let text = unsafe {
+        let mut len = 0usize;
+        while len < 4096 && *name.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(name, len))
+    };
+    println!("device: named {text:?}");
+    com::S_OK
+}
+
+/// Slot 13. Refused, with the feature id and buffer size logged.
+///
+/// A wrong "yes" here is worse than a refusal: the title would then use a feature it believes was
+/// granted, and the failure would surface as wrong pixels or a fault far from this call. The log line
+/// is how the console's feature enum gets learned — which ids appear, and how big each answer is.
+///
+/// # Safety
+///
+/// `params` must be null or point at `size` writable bytes.
+pub unsafe extern "system" fn check_feature_support(
+    _this: *const Header,
+    feature: u32,
+    params: *mut core::ffi::c_void,
+    size: u32,
+) -> HResult {
+    let _ = params;
+    println!(
+        "device: CheckFeatureSupport({feature:#x}) for {size} bytes refused — answering yes without knowing the struct would be worse"
+    );
+    com::DXGI_UNSUPPORTED
+}
+
+/// Slot 0. The device answers for `IUnknown` and for every device level; anything else is refused with
+/// a null out pointer.
+///
+/// # Safety
+///
+/// `this` must be one of our objects; `iid` and `out` follow COM's contract.
+pub unsafe extern "system" fn query_interface(
+    this: *const Header,
+    iid: *const Iid,
+    out: *mut *const Header,
+) -> HResult {
+    // SAFETY: the caller's contract; a null identifier answers nothing.
+    let known = unsafe { iid.as_ref() }.is_some_and(answers);
+    unsafe { com::answer(iid, if known { Some(this) } else { None }, out) }
+}
+
+/// The device's table. Every slot is filled: mapped ones with an answer, the rest with [`missing`] so a
+/// call reports the slot it landed on.
+///
+/// Each unmapped slot gets its **own** instantiation of the refusal, which is why the list below is
+/// spelled out: the slot number is a const generic, and one shared function could not say which of the
+/// 160 it was. A null slot would be worse than any of this — it is a call to address zero, the one
+/// failure that cannot be logged.
+///
+/// The order of this file is the table's order, so a slot's answer can be read off the source without
+/// counting.
+macro_rules! refusals {
+    ($which:expr, $($slot:literal),+ $(,)?) => {
+        match $which {
+            $($slot => missing::<$slot> as *const (),)+
+            // Unreachable with the full list below, and required by the compiler without it.
+            _ => std::ptr::null(),
+        }
+    };
+}
+
+static FUNCTIONS: Table<{ SLOTS }> = {
+    let mut f = [std::ptr::null(); SLOTS];
+    let mut i = 0;
+    while i < SLOTS {
+        f[i] = refusals!(i, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159);
+        i += 1;
+    }
+    // The answers that exist, placed after the fill so each one reads as a decision rather than as a
+    // line in a wall.
+    f[0] = query_interface as *const ();
+    f[1] = com::add_ref as *const ();
+    f[2] = com::release as *const ();
+    f[3] = get_private_data as *const ();
+    f[4] = set_private_data as *const ();
+    f[5] = get_private_data_interface as *const ();
+    f[6] = set_name as *const ();
+    f[7] = node_count as *const ();
+    f[13] = check_feature_support as *const ();
+    Table(f)
+};
+
+/// Slot 3. Private data is the title's own scratch space on an object, keyed by a GUID it invented.
+///
+/// Nothing is retained, which is stated rather than hidden: the honest answer to a lookup is
+/// `DXGI_ERROR_NOT_FOUND`, and it is accurate — there is none here. Retaining it would be a map keyed
+/// by GUID on a path the title may take during creation, and no behaviour in this title is known to
+/// depend on reading its own data back. If one does, this is the line that changes.
+///
+/// # Safety
+///
+/// `value` must be null or point at the size it says it points at.
+pub unsafe extern "system" fn get_private_data(
+    _this: *const Header,
+    guid: *const Iid,
+    size: *mut u32,
+    value: *mut core::ffi::c_void,
+) -> HResult {
+    let _ = (guid, value);
+    if size.is_null() {
+        return com::E_INVALIDARG;
+    }
+    // SAFETY: checked non-null above; the caller's contract is that it is one dword it reads.
+    unsafe { *size = 0 };
+    com::DXGI_NOT_FOUND
+}
+
+/// Slot 4. Accepted and dropped, see [`get_private_data`] for why that is the honest pair.
+///
+/// # Safety
+///
+/// `data` must be null or point at `size` readable bytes; nothing here reads them.
+pub unsafe extern "system" fn set_private_data(
+    _this: *const Header,
+    guid: *const Iid,
+    size: u32,
+    data: *const core::ffi::c_void,
+) -> HResult {
+    let _ = (guid, size, data);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        println!("device: private data accepted and not retained; a later lookup says NOT_FOUND");
+    }
+    com::S_OK
+}
+
+/// Slot 5. No interfaces are kept, so none can be handed out.
+///
+/// # Safety
+///
+/// `iid` must be null or 16 readable bytes; `object` must be room for one pointer or null.
+pub unsafe extern "system" fn get_private_data_interface(
+    _this: *const Header,
+    iid: *const Iid,
+    object: *mut *const core::ffi::c_void,
+) -> HResult {
+    let _ = iid;
+    if !object.is_null() {
+        // SAFETY: checked non-null; a refusal leaves nothing plausible behind.
+        unsafe { *object = std::ptr::null_mut() };
+    }
+    com::DXGI_NOT_FOUND
+}
+
+/// The device itself. One per process, permanent: releasing it must not free a `static`, and a title
+/// that tears the device down at shutdown and queries it afterwards still gets a live object.
+pub static DEVICE: Header = Header::permanent(&FUNCTIONS);
+
+/// Hand the device to a caller as one of its interfaces.
+///
+/// # Safety
+///
+/// `iid` and `out` follow COM's contract: an identifier to read and room for one pointer.
+pub unsafe fn create(iid: *const Iid, out: *mut *const Header) -> HResult {
+    // A creation call hands out a reference when it succeeds; the device is permanent, so the failure
+    // path has nothing to drop.
+    // SAFETY: the caller's contract; a null identifier answers nothing.
+    let known = unsafe { iid.as_ref() }.is_some_and(answers);
+    unsafe { com::answer(iid, if known { Some(&DEVICE) } else { None }, out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_slot_is_filled_so_no_call_lands_on_address_zero() {
+        for slot in 0..SLOTS {
+            assert!(!FUNCTIONS.slot(slot).is_null(), "slot {slot} is null");
+        }
+        assert!(FUNCTIONS.slot(SLOTS).is_null(), "and there is no slot beyond the end");
+    }
+
+    #[test]
+    fn the_object_methods_are_where_com_puts_them() {
+        assert_eq!(FUNCTIONS.slot(0), query_interface as *const ());
+        assert_eq!(FUNCTIONS.slot(1), com::add_ref as *const ());
+        assert_eq!(FUNCTIONS.slot(2), com::release as *const ());
+    }
+
+    #[test]
+    fn one_card_means_one_node() {
+        assert_eq!(node_count(std::ptr::null()), 1);
+    }
+
+    #[test]
+    fn the_device_answers_for_every_level_it_claims() {
+        let mut out: *const Header = std::ptr::without_provenance_mut(0x1);
+        for iid in DEVICE_LEVELS.iter().chain([IID_DEVICE].iter()) {
+            // SAFETY: identifiers on the stack and our own slot.
+            let hr = unsafe { create(iid, &mut out) };
+            assert_eq!(hr, com::S_OK, "{}", com::guid_text(iid));
+            assert_eq!(out, &DEVICE, "the device is its own identity at every level");
+        }
+        let other = com::guid(0xdead_beef, 0, 0, [0; 8]);
+        let mut out2: *const Header = std::ptr::without_provenance_mut(0x2);
+        // SAFETY: as above.
+        assert_eq!(unsafe { create(&other, &mut out2) }, com::E_NOINTERFACE);
+        assert!(out2.is_null());
+    }
+
+    #[test]
+    fn the_level_number_is_not_the_table_index() {
+        // SAFETY: identifiers on the stack.
+        assert_eq!(unsafe { level_of(&IID_DEVICE) }, Some(0));
+        // SAFETY: as above.
+        assert_eq!(unsafe { level_of(&DEVICE_LEVELS[8]) }, Some(11));
+        // SAFETY: as above.
+        assert_eq!(unsafe { level_of(&DEVICE_LEVELS[0]) }, Some(1));
+        // SAFETY: as above.
+        assert_eq!(unsafe { level_of(&com::guid(1, 2, 3, [4; 8])) }, None);
+        // SAFETY: null is the case under test.
+        assert_eq!(unsafe { level_of(std::ptr::null()) }, None);
+    }
+
+    #[test]
+    fn the_interesting_slots_have_names_because_somebody_had_to_watch() {
+        // These three are why the map is worth keeping as data: two of them are the memory design and
+        // the frame-rate target, and neither exists on the PC.
+        assert_eq!(slot_name(133), "CreateResourceAtAddress");
+        assert_eq!(slot_name(80), "WaitFrame");
+        assert_eq!(slot_name(74), "RegisterPagePool");
+        assert_eq!(slot_name(13), "CheckFeatureSupport");
+        assert_eq!(slot_name(159), "unnamed");
+    }
+
+    #[test]
+    fn a_name_reaches_the_log_and_a_null_name_is_harmless() {
+        // The title's debug names are the cheapest information about what a resource is for.
+        let name: Vec<u16> = "BackBuffer".encode_utf16().chain([0]).collect();
+        // SAFETY: our own terminated string; the object pointer is never read.
+        assert_eq!(unsafe { set_name(std::ptr::null(), name.as_ptr()) }, com::S_OK);
+        // SAFETY: null is the case under test.
+        assert_eq!(unsafe { set_name(std::ptr::null(), std::ptr::null()) }, com::S_OK);
+    }
+
+    #[test]
+    fn an_unmapped_slot_refuses_without_reading_its_arguments() {
+        // SAFETY: the refusal reads nothing but the object pointer, which here is null on purpose.
+        let hr = unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn(*const Header) -> HResult>(FUNCTIONS.slot(133))(std::ptr::null()) };
+        assert_eq!(hr, com::DXGI_UNSUPPORTED);
+    }
+}

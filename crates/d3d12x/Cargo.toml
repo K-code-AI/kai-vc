@@ -11,3 +11,7 @@ dll = []
 
 [lib]
 crate-type = ["lib", "cdylib"]
+
+[dependencies]
+device = { path = "../device" }
+com = { path = "../com" }

@@ -24,6 +24,17 @@ version = "0.1.0"
 [[package]]
 name = "d3d12x"
 version = "0.1.0"
+dependencies = [
+ "com",
+ "device",
+]
+
+[[package]]
+name = "device"
+version = "0.1.0"
+dependencies = [
+ "com",
+]
 
 [[package]]
 name = "gpu"

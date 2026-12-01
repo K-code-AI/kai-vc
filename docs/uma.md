@@ -266,14 +266,21 @@ Two things the table makes sharp rather than debatable:
    why our host-pointer pools should be safe from it and a VRAM cache is not. Whether driver 620 still
    does this decides how much of the cache can be mapped at all; it needs a card allocation, so it waits
    with item 1.
-5. **Does the title honour a linear answer?** `crates/xg` answers `XGSuggestSwizzleMode` with linear
+5. **`CreateResourceAtAddress`, slot 133, is where the two halves meet.** The title asks the device for a
+   resource *at an address it chose*, and `D3D12ConfigureVirtualMemoryX` has already told it that graphics
+   addresses are its own CPU addresses. So the answer is a placement in the pool, and it is the one device
+   method the memory design can serve better than an emulated console address space could. Refused today.
+   Slots 78 to 81 — frame pacing — are where "steady 30 fps as rendered" is decided, and are refused today
+   for the same reason: answering them with a promise rather than the frame's real timing is how a layer
+   ends up frame-generating.
+6. **Does the title honour a linear answer?** `crates/xg` answers `XGSuggestSwizzleMode` with linear
    for streamed assets and the card's modes for targets, and prints one line per distinct question —
    `xg: 1024x1024 dims 3 flags 0x0 -> linear (mode 0)`. Whether the title accepts that, or overrides it
    in its own description, is the difference between the upload copies being deletable and being ours
    to implement. It answers itself in the first ordinary log; the fallback is `XG_SWIZZLE=console`, and
    behind that, `XGCreateTextureComputer`, which is refused today rather than guessed at because a wrong
    layout does not fail, it draws scrambled geometry minutes later.
-6. **Pipeline cost, which nothing here has measured yet.** On an RTX 4070 this title's pipelines take a
+7. **Pipeline cost, which nothing here has measured yet.** On an RTX 4070 this title's pipelines take a
    median of 0.4 s and a p90 of 10 s across roughly 94,000 of them, and some 600 recompile in every
    process whatever the cache holds. A 30 fps target with that ahead of it needs a policy — a wait
    budget per frame, unready draws dropped rather than stalled on — settled before the first frame is

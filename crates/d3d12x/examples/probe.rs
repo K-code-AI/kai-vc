@@ -123,19 +123,69 @@ fn main() {
         }
     }
 
-    // The device request must refuse *cleanly*: an error code and a null pointer.
+    // The device request must hand back our object, and its table must answer the way the device says
+    // it does — read through memory and called, exactly as the title will, with nothing in this process
+    // sharing an address space with the DLL's Rust code.
     if let Some(&at) = found.get(2) {
-        // SAFETY: our own function; the IID is a 16-byte constant and the out is our own slot.
+        // SAFETY: our own function, called with the signature the title uses.
         let f: unsafe extern "win64" fn(*const c_void, *const u32, *const u8, *mut *mut c_void) -> i32 =
             unsafe { std::mem::transmute(at) };
-        let mut out: *mut c_void = std::ptr::without_provenance_mut(0x1);
+        let mut device: *mut c_void = std::ptr::null_mut();
         let params = [0x0002_0004u32];
-        let hr = unsafe { f(std::ptr::null(), params.as_ptr(), IID_DEVICE_11.as_ptr(), &mut out) };
-        if hr == 0 || !out.is_null() {
-            println!("FAIL  the device call returned {hr:#x} with {out:p}");
+        let hr = unsafe { f(std::ptr::null(), params.as_ptr(), IID_DEVICE_11.as_ptr(), &mut device) };
+        if hr != 0 || device.is_null() {
+            println!("FAIL  D3D12XboxCreateDevice returned {hr:#x} with {device:p}");
             failures += 1;
         } else {
-            println!("ok    device refused with {hr:#x} and a null pointer, as a refusal must be");
+            println!("ok    D3D12XboxCreateDevice handed back a device at {device:p}");
+            // SAFETY: the device is our object; its first word is its table, which is 160 slots long.
+            let table = unsafe { *(device as *const *const *const c_void) };
+
+            // Slot 7, GetNodeCount: one card, one node, read as the title reads it.
+            // SAFETY: slot 7 of a 160-slot table the DLL owns.
+            let node_count: unsafe extern "win64" fn(*const c_void) -> u32 =
+                unsafe { std::mem::transmute(table.add(7).read()) };
+            let nodes = unsafe { node_count(device) };
+            if nodes != 1 {
+                println!("FAIL  GetNodeCount said {nodes}");
+                failures += 1;
+            } else {
+                println!("ok    GetNodeCount through the table said 1");
+            }
+
+            // Slot 6, SetName: the title's own name for the device, which is the cheapest clue there is
+            // about what it is about to do.
+            // SAFETY: as above.
+            let set_name: unsafe extern "win64" fn(*const c_void, *const u16) -> i32 =
+                unsafe { std::mem::transmute(table.add(6).read()) };
+            let name: Vec<u16> = "KaiProbe".encode_utf16().chain([0]).collect();
+            if unsafe { set_name(device, name.as_ptr()) } != 0 {
+                println!("FAIL  SetName did not accept a name");
+                failures += 1;
+            } else {
+                println!("ok    SetName took a UTF-16 name and passed it to the log");
+            }
+
+            // Slot 133, CreateResourceAtAddress: refused, and that refusal is the design's to-do list.
+            // A refusal must be an error code, never a device that half-works.
+            // SAFETY: as above.
+            let at_address: unsafe extern "win64" fn(*const c_void) -> i32 =
+                unsafe { std::mem::transmute(table.add(133).read()) };
+            let hr = unsafe { at_address(device) };
+            if hr == 0 {
+                println!("FAIL  slot 133 claimed success without doing anything");
+                failures += 1;
+            } else {
+                println!("ok    slot 133 refused with {hr:#x}, and said which slot it was");
+            }
+
+            // The reference count must survive all of that: the title releases the device at shutdown,
+            // and a process-lifetime object has to still be there afterwards.
+            // SAFETY: as above.
+            let release: unsafe extern "win64" fn(*const c_void) -> u32 =
+                unsafe { std::mem::transmute(table.add(2).read()) };
+            let left = unsafe { release(device) };
+            println!("ok    released the device, {left} references left on a process-lifetime object");
         }
     }
 

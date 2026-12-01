@@ -1,0 +1,9 @@
+[package]
+name = "device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The console ID3D12Device: its 160 slots, what each one is called as far as anyone knows, and an honest refusal naming the ones we have not built."
+
+[dependencies]
+com = { path = "../com" }
