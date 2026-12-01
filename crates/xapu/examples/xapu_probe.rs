@@ -4,7 +4,7 @@
 //! PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
 //!     --target x86_64-pc-windows-msvc -p xapu --features dll --lib --examples
 //! WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
-//!     target/x86_64-pc-windows-msvc/release/examples/probe.exe
+//!     target/x86_64-pc-windows-msvc/release/examples/xapu_probe.exe
 //! ```
 //!
 //! The command structures are `repr(C, packed)`, and an 80-byte result is handed back into a buffer the

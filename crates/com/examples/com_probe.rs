@@ -4,7 +4,7 @@
 //! PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
 //!     --target x86_64-pc-windows-msvc -p com --features dll --lib --examples
 //! WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
-//!     target/x86_64-pc-windows-msvc/release/examples/probe.exe
+//!     target/x86_64-pc-windows-msvc/release/examples/com_probe.exe
 //! ```
 //!
 //! This is the mechanism every call in the layer goes through once the device exists: the title gets an

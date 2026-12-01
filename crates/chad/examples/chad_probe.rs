@@ -4,7 +4,7 @@
 //! PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
 //!     --target x86_64-pc-windows-msvc -p chad --features dll --lib --examples
 //! WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
-//!     target/x86_64-pc-windows-msvc/release/examples/probe.exe
+//!     target/x86_64-pc-windows-msvc/release/examples/chad_probe.exe
 //! ```
 //!
 //! The point is the **packed descriptor**. `StreamDesc` is `repr(C, packed)`, which means the title's

@@ -1,0 +1,13 @@
+[package]
+name = "xcrd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XCRDAPI.dll: the console's compression runtime, answered with the console's own not-available — and the identifier recorded."
+
+[features]
+# Off by default; see `crates/xmem`. Turns the entry point into an export.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]

@@ -7,14 +7,15 @@
 //! is what runs it here.
 
 use crate::exports::Backing;
-use crate::{Ledger, HUGE};
+use crate::HUGE;
 use core::ffi::c_void;
 
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
 const MEM_RELEASE: u32 = 0x0000_8000;
 const PAGE_READWRITE: u32 = 0x04;
-const DLL_PROCESS_ATTACH: u32 = 1;
+// No `DLL_PROCESS_ATTACH`, and no `DllMain` above it: a Rust cdylib's exported `DllMain` is never
+// called, because the CRT enters `_DllMainCRTStartup` instead — see the note in `lib.rs`.
 
 unsafe extern "system" {
     fn VirtualAlloc(address: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;

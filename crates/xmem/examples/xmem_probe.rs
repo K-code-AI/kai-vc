@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
-//!     --target x86_64-pc-windows-msvc -p xmem --features dll --example probe
-//! wine target/x86_64-pc-windows-msvc/release/examples/probe.exe
+//!     --target x86_64-pc-windows-msvc -p xmem --features dll --example xmem_probe
+//! wine target/x86_64-pc-windows-msvc/release/examples/xmem_probe.exe
 //! ```
 //!
 //! It loads `xmem.dll` the way a title would, resolves all twelve names, and then uses three of them

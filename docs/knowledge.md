@@ -172,7 +172,7 @@ Two conclusions that survive any rewrite:
 PATH=$HOME/.cargo/bin:$PATH cargo xwin build --release --offline \
     --target x86_64-pc-windows-msvc -p xmem --features dll --lib --examples
 WINEPREFIX=/Data/Scarlet/foundation/.wine-probe wine \
-    target/x86_64-pc-windows-msvc/release/examples/probe.exe
+    target/x86_64-pc-windows-msvc/release/examples/xmem_probe.exe
 ```
 
 Sixteen checks: the DLL loads, all twelve names resolve, the working set reads back the limits the
@@ -186,6 +186,30 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 `QueryInterface(IUnknown)` returning the same pointer, an unknown interface refused with a null out pointer, four
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
+
+## The import surface is closed: 587 bindings, all of them found
+
+The title binds **587 functions across 68 DLLs**. With the seven DLLs this layer builds staged next to it,
+every one of them resolves — no function missing inside a DLL that was there, and no DLL missing. That is
+the load-time gate, and it is checked by `scripts/stage.sh`, which runs the census from `stage/` as the
+application directory. Ask it again after adding anything; `crates/pe --example bindings` is the census, and
+it loads with `DONT_RESOLVE_DLL_REFERENCES` so no `DllMain` of ours or Wine's runs — it reads export tables,
+it does not execute anything.
+
+Three things that look like blockers and are not:
+
+- **`api-ms-win-*` and `ext-ms-*` are not files.** About forty of the title's imports are API *sets*, and
+  Wine's loader resolves them to whichever DLL implements them. Grepping `system32` for them finds nothing
+  and proves nothing. Ask the loader instead; it resolves all of them here.
+- **The title ships its own console DLLs.** `Bink2Scarlett.dll` (23 imports, cutscenes),
+  `XboxBvhBuilder.dll` (7, ray-tracing BVHs), `libHttpClient.GDK.dll` (38), `XCurl.dll`,
+  `amd_fidelityfx_{loader,upscaler}_xbox.dll` and the VC++ runtimes are all in the game directory. They are
+  x64 Windows code and they are not ours to reimplement — they only have to find what *they* import.
+- **What is actually ours is seven**: `xmem` (12), `AcpHal` (9), `chad` (5), `xapu` (5), `d3d12_xs` (3),
+  `xg_xs` (2), `XCRDAPI` (1).
+
+What the census does **not** say is whether any of it behaves correctly. It answers "will the loader get to
+`main`", which is the first question, not the first interesting one.
 
 ## Streamed audio is Opus, and it can be decoded here, offline
 
@@ -231,7 +255,7 @@ wrong eight bytes. The probe builds the structure byte by byte in a separate pro
 stream activated, the status block read back at offsets 0, 4 and 12, and silence where the transform would
 have been.
 
-`crates/d3d12x` has the same shape (`--example probe`) and one result worth keeping: the address range it hands
+`crates/d3d12x` has the same shape (`--example d3d12x_probe`) and one result worth keeping: the address range it hands
 the title comes from `GetSystemInfo` with the struct declared by hand, and under Wine the call returned
 `0x10000..=0x7ffffffeffff` — the queried value, not the built-in fallback of `0x7fffffffffff`, which is how
 we know the hand-declared field offsets are right. A wrong offset there compiles happily and hands the title
@@ -244,7 +268,7 @@ Three things learned by running it, each of which wasted a round until it was wr
   because the CRT enters at `_DllMainCRTStartup` and never calls a `DllMain` the DLL exports. The state
   installs itself on first use now, which cannot be missed.
 - **`--example` does not rebuild the DLL.** The example links the rlib; the cdylib is only built when
-  the lib target is in the build, so `--example probe` left the previous `xmem.dll` in place and every
+  the lib target is in the build, so `--example xmem_probe` left the previous `xmem.dll` in place and every
   re-run faithfully tested the old file. Ask for `--lib --examples`.
 - Rust's MSVC CRT needs no Windows SDK at run time here: Wine 11 runs the image as built, and
   `VirtualAlloc` through it behaves — the aligned-window-inside-a-reservation trick lands on 2 MB.

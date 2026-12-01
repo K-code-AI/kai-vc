@@ -1,6 +1,6 @@
 //! What the kernel actually did to a pool, printed rather than assumed.
 //!
-//! cargo run --offline --example probe
+//! cargo run --offline --example pool_probe
 
 use pool::HUGE;
 use pool::MapHint;
