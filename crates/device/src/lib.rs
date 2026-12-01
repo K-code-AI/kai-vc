@@ -39,6 +39,7 @@
 //! title's process. Unmapped slots do not even read their arguments — see [`missing`].
 
 pub mod fence;
+pub mod queue;
 
 use kaicom::{self as com, Header, HResult, Iid, Table};
 
@@ -540,6 +541,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[13] = check_feature_support as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
+    f[8] = queue::create_command_queue as *const ();
     f[36] = fence::create_fence as *const ();
     f[37] = device_removed_reason as *const ();
     f[69] = debug_filter as *const ();
