@@ -13,6 +13,8 @@
 use std::io;
 use std::ptr::NonNull;
 
+pub mod registry;
+
 /// The granularity everything here is reasoned about in: a transparent huge page.
 pub const HUGE: usize = 2 << 20;
 
