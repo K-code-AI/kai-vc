@@ -570,8 +570,27 @@ back texel-exact on both passes, **native and under Wine**. `R32_UINT` rather th
 uint is a read uint with no rounding in between, and a mismatch indicts the mechanism rather than the format
 conversion.
 
-What is left of the distinction is the **stage**, not the shape: a fragment shader writing to the same
-storage-image descriptor type is the same memory path and is still untested here. **The Wine case has since been run and holds** (below). The CPU read happens
+**And then the whole loop was run.** `spike/host-frame.c` does what the layer does every frame, in
+miniature: **one host allocation imported once as one `VkDeviceMemory`, holding two resources at different
+offsets** — the pool, in two lines — with the CPU writing a pattern into the first, a **fragment shader**
+sampling it and storing a derived value into the second, and the CPU reading the second back and checking
+every texel. Three frames, each with a different pattern:
+
+```
+ok    two resources in it: source at 0, result at 262144 (rowPitch 1024 and 1024, alignment 32 and 32)
+ok    pipeline built: one triangle, sampling host memory, storing to host memory
+ok    frame 0: the CPU wrote 65536 texels … every one of them was right
+ok    frame 1: …
+ok    frame 2: …
+PROVEN  one import, two resources, three frames, both directions, no copy, no flush, no transition
+```
+
+Native and under Wine, same source. The value written includes the **frame number**, so a result computed
+from the previous frame's bytes fails the check rather than looking plausible — which is the only way a
+single-frame test can pass and a frame loop still be wrong. Both images are `LINEAR` with `GENERAL` initial
+layout and **no transition is recorded anywhere in the file**, so a host-backed resource needs none: one
+fewer thing the title's command list has to be translated into. The render pass has **no attachments at
+all** — the frame's output is memory the CPU owns, so there is nothing to resolve, transition or store. **The Wine case has since been run and holds** (below). The CPU read happens
 after the queue is idle, so coherence is proven and concurrency is not: reading while the card is still
 writing is a hazard that needs ordinary pipelining to order it — a barrier or an event, cheap, not a copy.
 And the two directions were proven in separate programs, never interleaved in one loop.
@@ -698,10 +717,11 @@ Anyone re-deriving the per-kind table needs one fresh play session; nothing on d
 
 ## Open
 
-1. **Readback through a rendered path.** The image *shape* is settled — `spike/host-write-image.c` writes a
-   linear storage image over host memory and the CPU reads it exactly, native and under Wine. What is left is
-   the **stage**: a fragment shader writing that same descriptor, and both directions interleaved in one
-   loop, are untested.
+1. **Scale and shape, not mechanism.** The memory mechanism is now demonstrated end to end —
+   `spike/host-frame.c` runs one import, two resources inside it, three frames, CPU→fragment→storage→CPU,
+   exact on every texel, native and under Wine, with no copy, flush or transition. What remains on this
+   thread is whether it holds at the pool's scale (7.7 GiB of imports rather than 512 KiB) and for the
+   formats the title really uses, both of which are first-launch questions rather than bench ones.
    And 14.3 GB/s was taken with this agent holding ~100 GB of the machine and its own GPU context, so it is
    a floor — a clean re-run belongs alongside the first measurement that matters.
 2. **Locality per resource kind**, measured from the title's real access patterns rather than from a
