@@ -275,7 +275,7 @@ fn report_once(desc: &ResourceDesc, mode: u32) {
     if fresh {
         log.push(key);
     }
-    if !fresh && seen % 4096 != 0 {
+    if !fresh && !seen.is_multiple_of(4096) {
         return;
     }
     let t = tally();
