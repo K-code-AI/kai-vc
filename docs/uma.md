@@ -135,11 +135,26 @@ Two things it does not prove, both of which matter:
   per submit instead, winevulkan would have to parse and rewrite command buffers, which it does not do
   — command recording is a pass-through, and there is no place in it to insert an upload.
 
-  What that leaves, and what the test genuinely cannot exclude, is a copy timed between the submit and
-  the readback, which no test can catch from the CPU side. The direct check is accounting rather than
-  timing, and it is still worth running once: import something far above the noise — 64 MB — and watch
-  whether the card's memory usage grows when the image is used. Native placement makes the question not
-  arise, which joins `map_memory_placed` and dma-buf on that side of the scale.
+  What that left, and what no CPU-side test can exclude, is a copy timed between the submit and the
+  readback. That one is measured now, by accounting rather than timing — `spike/host-audit.c`, driver
+  620.73.04, nothing else on the card:
+
+  ```text
+  64 MiB imported: baseline 10364 MiB, peak 10409 MiB, delta 45 MiB
+  16 MiB imported: baseline 10364 MiB, peak 10409 MiB, delta 45 MiB
+  16 MiB again:    baseline 10364 MiB, peak 10409 MiB, delta 45 MiB
+  ```
+
+  **The delta does not know how big the import was.** The second run is the whole experiment: a mirror
+  costs proportionally, so 64 MiB would have moved the number about 48 MiB more than 16 MiB did. It moved
+  it by exactly the same 45 MiB — the fixed price of having a device at all — flat through the bind window
+  and the read window, and back to baseline when the process exits. There is no VRAM mirror.
+
+  The pair of experiments covers the ground together. A copy at bind time is excluded by the coherency
+  check: a staged copy would have gone stale when the CPU rewrote, and the rewrite was seen. A mirror in
+  VRAM is excluded by the accounting above. A restage per submit would require rewriting command buffers,
+  which the translation layer does not do. Native placement is still preferable for `map_memory_placed`,
+  dma-buf and the fault path — but it no longer has to be justified by suspicion about this.
 - **Pixel correctness under real textures**: mip selection, sRGB views, block-compressed formats,
   depth-stencil. Those are per-format and belong with the resource layer, not here.
 
