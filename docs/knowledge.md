@@ -180,6 +180,12 @@ title will be told, tools memory reads unavailable, and `XMemAllocDefault` retur
 address with both ends of it holding what was written — which is the only check in the list that cannot
 be satisfied by a stub. Use a private `WINEPREFIX`, not the owner's.
 
+`crates/d3d12x` has the same shape (`--example probe`) and one result worth keeping: the address range it hands
+the title comes from `GetSystemInfo` with the struct declared by hand, and under Wine the call returned
+`0x10000..=0x7ffffffeffff` — the queried value, not the built-in fallback of `0x7fffffffffff`, which is how
+we know the hand-declared field offsets are right. A wrong offset there compiles happily and hands the title
+somebody else's struct member as its address ceiling.
+
 Three things learned by running it, each of which wasted a round until it was written down:
 
 - **A `DllMain` exported from a Rust cdylib is not called.** The first version installed the state at

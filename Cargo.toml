@@ -4,7 +4,8 @@ members = ["crates/pool", "crates/gpu", "crates/watch", "crates/resident", "crat
     "crates/pe",
     "crates/xmem",
     "crates/win64",
-  "crates/xg"]
+  "crates/xg",
+  "crates/d3d12x"]
 
 [workspace.package]
 version = "0.1.0"

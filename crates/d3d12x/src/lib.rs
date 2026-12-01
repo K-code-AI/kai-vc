@@ -1,0 +1,394 @@
+//! `d3d12_xs.dll` — where the title asks for a graphics device, and where it asks what its graphics
+//! addresses are.
+//!
+//! The title imports exactly three functions from this DLL, and they are not three of a kind:
+//!
+//! | import | ours |
+//! |---|---|
+//! | `D3D12ConfigureVirtualMemoryX` | **implemented** — it states the UMA design and needs nothing else |
+//! | `D3D12XboxCreateDevice` | refused, with the reason below |
+//! | `D3D12SerializeVersionedRootSignature` | refused, with the reason below |
+//!
+//! # The one that is fully honoured
+//!
+//! `D3D12ConfigureVirtualMemoryX` is called before any graphics allocation, and it *asks us* what
+//! range of addresses the GPU's page tables will cover. Answering it is the whole memory design in
+//! two words: on this layer a graphics address **is** a CPU address, because the title's memory is one
+//! pool of host RAM that the card samples through imported host allocations. There is no separate GPU
+//! address space to carve out, so the answer is the process's own user-space window, and every address
+//! the title later hands a command list is one its own pointers could hold.
+//!
+//! # Why the other two are refused rather than approximated
+//!
+//! The obvious move for `D3D12XboxCreateDevice` is to forward to the host's `D3D12CreateDevice` and be
+//! done. It does not work, and the reason is the largest single piece of work in this project: **the
+//! device the title expects is not the host's device.** It was compiled against the console's D3D12,
+//! whose interfaces carry different vtables — the console exposes `ID3D12Device11`, whose table is not
+//! the PC's, and one working implementation of this title answers the call by emulating the console
+//! object graph itself (device, command list, queue, each with the extra methods) and using the host's
+//! D3D12 underneath only where it draws. Forwarding the pointer would give the title a host `ID3D12Device`
+//! whose slot 3 is not the method slot 3 means to it, which is not a failure but a jump to the wrong
+//! address on the first call.
+//!
+//! `D3D12SerializeVersionedRootSignature` is the smaller cousin: it turns the console's root signature
+//! description into a bytecode blob the driver can consume. Real work, well-bounded, and wrong-bytes
+//! failure mode again.
+//!
+//! Both refusals set the out pointer to null and return `E_NOTIMPL`, which is the shape a title can
+//! cope with, as opposed to a plausible pointer with the wrong vtable behind it. The first-frame
+//! consequence is honest: **without these two there is no rendering**, so they are the next things to
+//! build, and this module is where they will live.
+
+// The names are the API's, spelled as the title's import table spells them.
+#![allow(non_snake_case)]
+
+use core::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A Windows `HRESULT`.
+pub type HResult = i32;
+
+const S_OK: HResult = 0;
+const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
+/// `DXGI_ERROR_UNSUPPORTED`, for a refusal that is about the interface rather than the arguments.
+const UNSUPPORTED: HResult = 0x887A_0004_u32 as i32;
+
+/// A COM interface identifier.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<Iid>() == 16);
+
+const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Iid {
+    Iid {
+        data1,
+        data2,
+        data3,
+        data4,
+    }
+}
+
+/// `ID3D12Device`, the same identifier as on PC. Titles also import it as data in some builds; this
+/// title does not.
+pub const IID_DEVICE: Iid = guid(
+    0x1898_19f1,
+    0x1db6,
+    0x4b57,
+    [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+);
+
+/// The device levels, `ID3D12Device1` through `ID3D12Device8` and then `ID3D12Device11` last. The
+/// console's D3D12 goes up to 11, and which one the title asks to be created as is the only visible
+/// sign of how big its vtables are.
+pub const DEVICE_LEVELS: [Iid; 9] = [
+    guid(0x77ac_ce80, 0x638e, 0x4e65, [0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e]),
+    guid(0x30ba_a41e, 0xb15b, 0x475c, [0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28]),
+    guid(0x81da_dc15, 0x2bad, 0x4392, [0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98]),
+    guid(0xe865_df17, 0xa9ee, 0x46f9, [0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5]),
+    guid(0x8b4f_173b, 0x2fea, 0x4b80, [0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d]),
+    guid(0xc70b_221b, 0x40e4, 0x4a17, [0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc]),
+    guid(0x5c01_4b53, 0x68a1, 0x4b9b, [0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b]),
+    guid(0x728f_1fa2, 0xea11, 0x4a9f, [0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9]),
+    guid(0x5405_c344, 0xd457, 0x444e, [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39]),
+];
+
+/// Which device level an identifier names: `0` for the base interface, `1`..`8`, and `11` for the last
+/// entry, which is not `9` — the console table skips 9 and 10.
+pub fn device_level(iid: &Iid) -> Option<u32> {
+    if *iid == IID_DEVICE {
+        return Some(0);
+    }
+    match DEVICE_LEVELS.iter().position(|l| l == iid) {
+        // The ninth entry is `ID3D12Device11`, not `ID3D12Device9`. See `newer_layouts`.
+        Some(8) => Some(11),
+        Some(index) => Some(index as u32 + 1),
+        None => None,
+    }
+}
+
+/// Set when the title creates its device as `ID3D12Device11`, which means its command lists and queues
+/// carry the newer layouts too. Recorded rather than acted on today, because nothing is created yet;
+/// it is the kind of fact that must be noticed at creation and kept for the rest of the process.
+static NEWER_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's device was asked for as level 11.
+pub fn newer_layouts() -> bool {
+    NEWER_LAYOUTS.load(Ordering::Relaxed)
+}
+
+/// `D3D12ConfigureVirtualMemoryX`'s structure: three inputs describing console structures we do not
+/// have, and two outputs naming the address range graphics addresses fall in.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VirtualMemory {
+    pub flags: u32,
+    /// The GPU page table size, in 4 MiB pages.
+    pub page_table_pages: u32,
+    /// Memory kept across title processes for the frame buffer.
+    pub preserved_bytes: u32,
+    _pad: u32,
+    /// Out: the lowest graphics address the title may use.
+    pub lowest: u64,
+    /// Out: the highest.
+    pub highest: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<VirtualMemory>() == 0x20);
+const _: () = assert!(std::mem::offset_of!(VirtualMemory, lowest) == 0x10);
+const _: () = assert!(std::mem::offset_of!(VirtualMemory, highest) == 0x18);
+
+/// The process's own user-space window.
+///
+/// On Windows this is what `GetSystemInfo` reports; the struct is declared here rather than pulled in
+/// as a dependency, which means its layout is an assumption, so the values are sanity-checked and the
+/// canonical x64 window is used if they come back nonsense. Which way it went is printed once, so the
+/// ordinary log answers whether the assumption held instead of leaving a wrong range in silence.
+fn user_space() -> (u64, u64) {
+    const FALLBACK: (u64, u64) = (0x0001_0000, 0x7fff_ffff_ffff);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemInfo {
+            oem: u32,
+            page_size: u32,
+            min_app: usize,
+            max_app: usize,
+            active_mask: usize,
+            processors: u32,
+            processor_type: u32,
+            allocation_granularity: u32,
+            level: u16,
+            revision: u16,
+        }
+        unsafe extern "system" {
+            fn GetSystemInfo(info: *mut SystemInfo);
+        }
+        // SAFETY: our own zeroed buffer, sized as declared.
+        let mut info: SystemInfo = unsafe { std::mem::zeroed() };
+        // SAFETY: passing a valid pointer to a function that fills it in.
+        unsafe { GetSystemInfo(&mut info) };
+        let (lo, hi) = (info.min_app as u64, info.max_app as u64);
+        if lo >= 0x1000 && hi > lo && hi < (1 << 48) {
+            return (lo, hi);
+        }
+        say_once("GetSystemInfo gave an implausible range; using the canonical x64 user window");
+    }
+    #[cfg(not(windows))]
+    {}
+    FALLBACK
+}
+
+fn say_once(what: &str) {
+    static SPOKE: AtomicBool = AtomicBool::new(false);
+    if !SPOKE.swap(true, Ordering::Relaxed) {
+        println!("d3d12x: {what}");
+    }
+}
+
+/// `D3D12ConfigureVirtualMemoryX(config)` — see [`VirtualMemory`]. Implemented, not refused: it asks
+/// a question we have a real answer to, and answering it correctly is what lets the title believe its
+/// graphics addresses are its own pointers.
+///
+/// # Safety
+///
+/// `config` must be the title's own structure or null.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn D3D12ConfigureVirtualMemoryX(config: *mut VirtualMemory) -> HResult {
+    // SAFETY: the caller's contract, checked below by the null test.
+    let Some(config) = (unsafe { config.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let (lowest, highest) = user_space();
+    config.lowest = lowest;
+    config.highest = highest;
+    println!(
+        "d3d12x: graphics virtual memory {lowest:#x}..={highest:#x}; inputs flags {:#x}, {} x 4 MiB pages, {:#x} preserved",
+        config.flags, config.page_table_pages, config.preserved_bytes
+    );
+    S_OK
+}
+
+/// `D3D12XboxCreateDevice(adapter, parameters, iid, out)` — refused. See the module comment for why
+/// forwarding to the host is not available and what has to be built instead.
+///
+/// It still reads what it was given and says so, because the version and the requested level are the
+/// two facts the eventual implementation has to branch on, and the log line is how we learn whether
+/// this title asks for level 11 like the one we can read about or for something else.
+///
+/// # Safety
+///
+/// `parameters`, `iid` and `out` must be the title's own memory or null.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn D3D12XboxCreateDevice(
+    adapter: *const c_void,
+    parameters: *const u32,
+    iid: *const Iid,
+    out: *mut *mut c_void,
+) -> HResult {
+    let _ = adapter;
+    if parameters.is_null() || iid.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: both checked non-null above.
+    let (version, level) = unsafe { (parameters.read(), device_level(&*iid)) };
+    if level == Some(11) {
+        NEWER_LAYOUTS.store(true, Ordering::Relaxed);
+    }
+    if !out.is_null() {
+        // SAFETY: checked non-null; a refusal must not leave a plausible pointer behind.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    say_once(&format!(
+        "device request, version {version:#x}, {} — refused; the console device object is not built",
+        match level {
+            None => "an unknown interface".to_string(),
+            Some(0) => "ID3D12Device".to_string(),
+            Some(n) => format!("level {n}"),
+        }
+    ));
+    UNSUPPORTED
+}
+
+/// `D3D12SerializeVersionedRootSignature(desc, out, out_error)` — refused, for the reason in the
+/// module comment: the console description has to become host bytecode, and a near-miss there is a
+/// wrong root signature rather than an error.
+///
+/// # Safety
+///
+/// `desc` must be the title's description; `out` must be writable room for one pointer or null.
+#[cfg_attr(feature = "dll", unsafe(no_mangle))]
+pub unsafe extern "win64" fn D3D12SerializeVersionedRootSignature(
+    desc: *const c_void,
+    out: *mut *mut c_void,
+    error: *mut *mut c_void,
+) -> HResult {
+    let _ = desc;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null above.
+    unsafe { *out = std::ptr::null_mut() };
+    if !error.is_null() {
+        // SAFETY: checked non-null above.
+        unsafe { *error = std::ptr::null_mut() };
+    }
+    say_once("root signature serialization refused; the console-to-host translation is not built");
+    E_NOTIMPL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_range_is_a_real_window() {
+        let mut v = VirtualMemory {
+            flags: 1,
+            page_table_pages: 512,
+            preserved_bytes: 0x2000_0000,
+            ..Default::default()
+        };
+        // SAFETY: our own structure.
+        let hr = unsafe { D3D12ConfigureVirtualMemoryX(&mut v) };
+        assert_eq!(hr, S_OK);
+        assert!(v.lowest < v.highest, "an empty address range would stop every allocation");
+        assert!(v.highest < 1 << 48, "graphics addresses must stay in canonical user space");
+        // The inputs are the title's; reading them must not disturb them.
+        assert_eq!((v.flags, v.page_table_pages, v.preserved_bytes), (1, 512, 0x2000_0000));
+    }
+
+    #[test]
+    fn a_null_configuration_is_refused() {
+        // SAFETY: null, which is the case under test.
+        assert_eq!(unsafe { D3D12ConfigureVirtualMemoryX(std::ptr::null_mut()) }, E_INVALIDARG);
+    }
+
+    #[test]
+    fn the_base_device_interface_is_recognised_as_level_zero() {
+        assert_eq!(device_level(&IID_DEVICE), Some(0));
+    }
+
+    #[test]
+    fn the_ninth_entry_is_device_11_and_not_device_9() {
+        // The console table skips 9 and 10; reading the index as the level would name it wrong and
+        // then apply the older layouts to a title that needs the newer ones.
+        assert_eq!(device_level(&DEVICE_LEVELS[8]), Some(11));
+        assert_eq!(device_level(&DEVICE_LEVELS[0]), Some(1));
+        assert_eq!(device_level(&DEVICE_LEVELS[7]), Some(8));
+    }
+
+    #[test]
+    fn an_unknown_interface_is_not_a_device() {
+        let other = guid(0xdead_beef, 0x0001, 0x0002, [0; 8]);
+        assert_eq!(device_level(&other), None);
+    }
+
+    #[test]
+    fn a_device_request_refuses_and_leaves_no_plausible_pointer() {
+        let params = [0x0002_0004u32, 0, 0, 0];
+        let mut p: *mut c_void = std::ptr::without_provenance_mut(0x1);
+        // SAFETY: our own memory throughout.
+        let hr = unsafe {
+            D3D12XboxCreateDevice(std::ptr::null(), params.as_ptr(), &DEVICE_LEVELS[8], &mut p)
+        };
+        assert_eq!(hr, UNSUPPORTED);
+        assert!(p.is_null());
+        assert!(newer_layouts(), "asking as level 11 is the sign the newer layouts apply");
+    }
+
+    #[test]
+    fn a_missing_parameter_or_identifier_is_invalid_not_unimplemented() {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let iid = IID_DEVICE;
+        // SAFETY: nulls, which is the case under test.
+        assert_eq!(
+            unsafe {
+                D3D12XboxCreateDevice(std::ptr::null(), std::ptr::null(), &iid, &mut p)
+            },
+            E_INVALIDARG
+        );
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe {
+                D3D12XboxCreateDevice(
+                    std::ptr::null(),
+                    params_null().as_ptr(),
+                    std::ptr::null(),
+                    &mut p
+                )
+            },
+            E_INVALIDARG
+        );
+    }
+
+    fn params_null() -> [u32; 1] {
+        [0x0002_0004]
+    }
+
+    #[test]
+    fn the_root_signature_call_refuses_both_outputs_cleanly() {
+        let mut blob: *mut c_void = std::ptr::without_provenance_mut(0x1);
+        let mut err: *mut c_void = std::ptr::without_provenance_mut(0x2);
+        let desc = [0u8; 32];
+        // SAFETY: our own memory.
+        let hr = unsafe {
+            D3D12SerializeVersionedRootSignature(desc.as_ptr().cast(), &mut blob, &mut err)
+        };
+        assert_eq!(hr, E_NOTIMPL);
+        assert!(blob.is_null() && err.is_null());
+        // SAFETY: a null out pointer is the caller's error, not ours.
+        assert_eq!(
+            unsafe {
+                D3D12SerializeVersionedRootSignature(desc.as_ptr().cast(), std::ptr::null_mut(), std::ptr::null_mut())
+            },
+            E_INVALIDARG
+        );
+    }
+}

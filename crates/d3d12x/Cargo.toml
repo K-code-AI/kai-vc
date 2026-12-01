@@ -1,0 +1,13 @@
+[package]
+name = "d3d12x"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "d3d12_xs.dll: the address-range question is answered; the device object that the title's vtables expect is the work this module is for."
+
+[features]
+# Off by default; see `crates/xmem`.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]
