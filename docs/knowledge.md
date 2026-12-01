@@ -187,6 +187,12 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
 
+`crates/chad` has one too, and its value is the packed descriptor: `StreamDesc` puts a `*const f32` at
+byte 20, unaligned, which is a layout mistake that compiles, loads, and then follows a pointer made of the
+wrong eight bytes. The probe builds the structure byte by byte in a separate process and gets a 256 x 2
+stream activated, the status block read back at offsets 0, 4 and 12, and silence where the transform would
+have been.
+
 `crates/d3d12x` has the same shape (`--example probe`) and one result worth keeping: the address range it hands
 the title comes from `GetSystemInfo` with the struct declared by hand, and under Wine the call returned
 `0x10000..=0x7ffffffeffff` — the queried value, not the built-in fallback of `0x7fffffffffff`, which is how

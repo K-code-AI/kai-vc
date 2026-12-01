@@ -1,0 +1,13 @@
+[package]
+name = "chad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chad.dll: the audio coprocessor's completion protocol, honoured with silence where the transform cannot be computed."
+
+[features]
+# Off by default; see `crates/xmem`. Turns the five entry points into exports.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]
