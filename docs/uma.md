@@ -725,9 +725,28 @@ every format tried, under initial layouts `GENERAL`, `UNDEFINED` and `SHADER_REA
 the mip count and not the state we asked for; the control that makes the finding mean something is that the
 same call with `OPTIMAL` tiling accepts seven levels. Two consequences, both already designed around. A chain
 is **several images at successive offsets** in one import — which is what `linear_chain` lays out, and what
-makes the pool's one-import-many-resources shape not a flourish but a requirement. And a mip-chained texture
-filtered across levels is not a host-memory texture at all: it is the scattered, hot, cache-worthy access the
-residency rule already sends to VRAM, which is a kinder way to say the driver decided it for us.
+makes the pool's one-import-many-resources shape not a flourish but a requirement.
+
+**And the shader can be made to choose between them.** `spike/host-lod.c` puts three levels (64, 32, 16 texels
+a side) into one import and indexes them from the fragment stage with a **per-fragment** index —
+`levels[nonuniformEXT(level)]`, the hard case, not a push constant read under uniform control flow — writing
+the result into a fourth host-backed image the CPU then checks. Every output texel came from the level its own
+coordinate asked for, on three draws that each asked differently, **native and under Wine**:
+
+```
+ok    levels inside one import: 64x64@0(pitch 256) 32x32@65536(pitch 128) 16x16@98304(pitch 64)
+ok    base 0: every one of 4096 output texels came from the level its own x asked for
+PROVEN  three linear images in one import are a mip chain a shader can choose between, per fragment
+```
+
+**Where that leaves the design, stated exactly.** The *memory* is capable: a chain of host-backed levels is a
+workable thing, so a mip-mapped texture need not be exiled to VRAM on memory grounds. What is not settled is
+**semantics**: a title's shader writes `texture(t, uv)` and lets hardware pick the level of a *real* chain, and
+there is no real chain here to pick from. Serving it means the layer's shader compiler lowering implicit LOD
+into an image-array index plus a computed blend of two levels — which the spike shows the runtime can execute,
+not that the compiler will produce. Until that lowering exists, the residency rule's answer stands for
+mip-mapped sampled textures: they are VRAM material. The finding changes the *reason* — not because host memory
+cannot hold a chain, but because nothing yet translates the question into one.
 
 The layer answers with the linear sum, smaller than the driver's own tiled answer for the same texture (21504
 against 23552 for a 64x64 `rgba8` chain). Deliberate: we are describing memory the CPU can walk, and paying for
