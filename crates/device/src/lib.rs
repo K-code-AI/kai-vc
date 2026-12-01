@@ -38,6 +38,8 @@
 //! Nothing here may panic: the caller is Windows, and a panic that cannot unwind through it aborts the
 //! title's process. Unmapped slots do not even read their arguments — see [`missing`].
 
+pub mod fence;
+
 use kaicom::{self as com, Header, HResult, Iid, Table};
 
 /// The console device's slot count. `Table<N>` carries it so a table one method short is a definition
@@ -538,6 +540,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[13] = check_feature_support as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
+    f[36] = fence::create_fence as *const ();
     f[37] = device_removed_reason as *const ();
     f[69] = debug_filter as *const ();
     f[74] = register_page_pool as *const ();
