@@ -1,13 +1,15 @@
 //! `d3d12_xs.dll` — where the title asks for a graphics device, and where it asks what its graphics
 //! addresses are.
 //!
-//! The title imports exactly three functions from this DLL, and they are not three of a kind:
+//! The title imports exactly three functions from this DLL, and a fourth arrives from a DLL the title
+//! ships alongside it. What each one gets:
 //!
 //! | import | ours |
 //! |---|---|
 //! | `D3D12ConfigureVirtualMemoryX` | **implemented** — it states the UMA design and needs nothing else |
-//! | `D3D12XboxCreateDevice` | refused, with the reason below |
+//! | `D3D12XboxCreateDevice` | **implemented** — it hands out our own console-shaped device |
 //! | `D3D12SerializeVersionedRootSignature` | refused, with the reason below |
+//! | `D3D12CreateRootSignatureDeserializer` | refused — the upscaler imports it, and an import that cannot be resolved is a load failure for the whole process where a refusal is one feature that does not run |
 //!
 //! # The one that is fully honoured
 //!
@@ -18,7 +20,7 @@
 //! address space to carve out, so the answer is the process's own user-space window, and every address
 //! the title later hands a command list is one its own pointers could hold.
 //!
-//! # Why the other two are refused rather than approximated
+//! # Why the device is ours rather than the host's
 //!
 //! The obvious move for `D3D12XboxCreateDevice` is to forward to the host's `D3D12CreateDevice` and be
 //! done. It does not work, and the reason is the largest single piece of work in this project: **the
@@ -26,18 +28,30 @@
 //! whose interfaces carry different vtables — the console exposes `ID3D12Device11`, whose table is not
 //! the PC's, and one working implementation of this title answers the call by emulating the console
 //! object graph itself (device, command list, queue, each with the extra methods) and using the host's
-//! D3D12 underneath only where it draws. Forwarding the pointer would give the title a host `ID3D12Device`
-//! whose slot 3 is not the method slot 3 means to it, which is not a failure but a jump to the wrong
-//! address on the first call.
+//! D3D12 underneath only where it draws. Forwarding the pointer would give the title a host
+//! `ID3D12Device` whose slot 3 is not the method slot 3 means to it, which is not a failure but a jump
+//! to the wrong address on the first call.
 //!
-//! `D3D12SerializeVersionedRootSignature` is the smaller cousin: it turns the console's root signature
-//! description into a bytecode blob the driver can consume. Real work, well-bounded, and wrong-bytes
-//! failure mode again.
+//! So the call returns [`device::DEVICE`], whose table answers the slots that have been built and
+//! refuses every other one **by number**, once each. That refusal is the design of this whole surface:
+//! the first time the title creates a device, the log becomes a list of the device methods it calls,
+//! in the order it calls them, and that list is what the next hundred slots get built against. What it
+//! does not do is pretend. A plausible pointer with the wrong table behind it is not a failure the
+//! title can report.
 //!
-//! Both refusals set the out pointer to null and return `E_NOTIMPL`, which is the shape a title can
-//! cope with, as opposed to a plausible pointer with the wrong vtable behind it. The first-frame
-//! consequence is honest: **without these two there is no rendering**, so they are the next things to
-//! build, and this module is where they will live.
+//! # The refusal that is still a refusal
+//!
+//! `D3D12SerializeVersionedRootSignature` turns the console's root signature description into a
+//! bytecode blob a driver can consume. Well-bounded, and the wrong-bytes failure mode again: a
+//! near-miss is not an error but a root signature whose parameters are somebody else's, which surfaces
+//! three frames later as a draw reading the wrong constants. It sets the out pointer to null and
+//! returns `E_NOTIMPL`, which a title can cope with.
+//!
+//! The consequence for a first frame is stated plainly, because it decides what is worth building
+//! next: without root signature translation there is no root signature, without a root signature the
+//! title cannot build a pipeline state, and without a pipeline state nothing is drawn. Root signature
+//! translation is the second-longest pole here; the longest is turning the console's shaders into
+//! something this card executes, and neither is in this module's control.
 
 // The names are the API's, spelled as the title's import table spells them.
 #![allow(non_snake_case)]
