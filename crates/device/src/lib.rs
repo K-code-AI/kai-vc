@@ -39,6 +39,7 @@
 //! title's process. Unmapped slots do not even read their arguments — see [`missing`].
 
 pub mod allocator;
+pub mod command_list;
 pub mod fence;
 pub mod heap;
 pub mod queue;
@@ -119,7 +120,11 @@ pub fn slot_name(slot: usize) -> &'static str {
         2 => "Release",
         3 => "GetPrivateData",
         4 => "SetPrivateData",
-        5 => "GetPrivateDataInterface",
+        // The header's name for slot 5 is `SetPrivateDataInterface`; the earlier draft of this
+        // table called it `GetPrivateDataInterface`, and that wrong name is what led to the corruption fixed
+        // in the object methods: a reader who trusts it looks for a getter and writes through the third
+        // argument, which is an interface passed by value.
+        5 => "SetPrivateDataInterface",
         6 => "SetName",
         7 => "GetNodeCount",
         8 => "CreateCommandQueue",
@@ -613,6 +618,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[5] = set_private_data_interface as *const ();
     f[6] = set_name as *const ();
     f[7] = node_count as *const ();
+    f[12] = command_list::create_command_list as *const ();
     f[13] = check_feature_support as *const ();
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
