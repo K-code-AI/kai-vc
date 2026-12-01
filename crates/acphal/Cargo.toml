@@ -1,0 +1,13 @@
+[package]
+name = "acphal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AcpHal.dll: the audio processor's heap, and the 32-bit address space the title uses to name what is in it."
+
+[features]
+# Off by default; see `crates/xmem`. Turns the entry points into exports.
+dll = []
+
+[lib]
+crate-type = ["lib", "cdylib"]

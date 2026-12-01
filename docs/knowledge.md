@@ -187,6 +187,26 @@ calls it. Under Wine a separate process does exactly that and the counts come ou
 releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
 because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
 
+## Audio device addresses are a numbering, not a window
+
+`ApuMapVirtualAddress` returns a `u32` for a buffer in ordinary 64-bit host memory. That is not a window
+into the address space and not an offset into one arena: it is a **numbering**, handed out by an allocator
+over a 32-bit range starting above zero, kept consistent with real pointers by the layer. Both directions
+have to answer for addresses *inside* a block, because a title hands the coprocessor pointers into buffers
+it was given, not just their starts.
+
+Two things a numbering makes easy to get wrong, both found while writing `crates/acphal`:
+
+- **The byte budget drifts open if you subtract the freed span after coalescing.** Freeing joins the block
+  with the alignment hole `take` left in front of it, and that hole was never counted as used — so
+  subtracting the joined range under-counts on every aligned allocation until the declared limit stops
+  meaning anything. Subtract what was requested; join only for the free list.
+- **A notification word is a device address and the title spins on it from another thread.** `submit`
+  takes a word address to set to 1 when the command is done. It has to be translated through the same map
+  before it can be written, and written volatilely. A completion *message* does not release that spin — a
+  title would hang with a perfectly healthy queue. It is the first thing to check when audio does not
+  start.
+
 `crates/chad` has one too, and its value is the packed descriptor: `StreamDesc` puts a `*const f32` at
 byte 20, unaligned, which is a layout mistake that compiles, loads, and then follows a pointer made of the
 wrong eight bytes. The probe builds the structure byte by byte in a separate process and gets a 256 x 2
