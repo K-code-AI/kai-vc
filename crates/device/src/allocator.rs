@@ -277,8 +277,10 @@ mod tests {
     }
     impl Drop for Owned {
         fn drop(&mut self) {
-            // SAFETY: the header is the object's first word and this is the last reference.
-            unsafe { com::release(self.header()) };
+            // The vtable's own release, not `com::release`: that one only decrements and never frees, so
+            // calling it here would leak the object while this helper's comment claimed it was reclaimed.
+            // SAFETY: the pointer came from `Box::into_raw` in `create_*`, and this is the last reference.
+            unsafe { com::release_boxed::<Allocator>(self.0) };
         }
     }
 

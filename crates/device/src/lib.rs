@@ -42,6 +42,7 @@ pub mod allocator;
 pub mod fence;
 pub mod heap;
 pub mod queue;
+pub mod resource;
 
 use kaicom::{self as com, Header, HResult, Iid, Table};
 
@@ -615,6 +616,7 @@ static FUNCTIONS: Table<{ SLOTS }> = {
     f[15] = descriptor_increment as *const ();
     f[25] = allocation_info as *const ();
     f[108] = allocation_info2 as *const ();
+    f[133] = resource::create_placed_resource_at_address as *const ();
     f[8] = queue::create_command_queue as *const ();
     f[9] = allocator::create_command_allocator as *const ();
     f[14] = heap::create_descriptor_heap as *const ();
@@ -847,8 +849,19 @@ mod tests {
 
     #[test]
     fn an_unmapped_slot_refuses_without_reading_its_arguments() {
+        // The last slot in the table, which nothing serves and nothing plans to. It used to be slot 133, and
+        // that choice is a lesson worth keeping: this test handed one null argument to whatever the slot held,
+        // which was harmless while the slot was a stub reading nothing and became a segfault the day slot 133
+        // became `CreatePlacedResourceX1`, because the real signature takes six arguments and the five beyond
+        // the first arrive as whatever the registers held. A test that calls a slot blind is only as safe as the
+        // slot's silence; pin the example to a slot that will stay silent, and give a real slot real tests.
+        let last = SLOTS - 1;
         // SAFETY: the refusal reads nothing but the object pointer, which here is null on purpose.
-        let hr = unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn(*const Header) -> HResult>(FUNCTIONS.slot(133))(std::ptr::null()) };
+        let hr = unsafe {
+            std::mem::transmute::<*const (), unsafe extern "system" fn(*const Header) -> HResult>(
+                FUNCTIONS.slot(last),
+            )(std::ptr::null())
+        };
         assert_eq!(hr, com::DXGI_UNSUPPORTED);
     }
 
