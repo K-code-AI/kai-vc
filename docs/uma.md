@@ -38,9 +38,30 @@ GB against 11.2 GB free on our card while playing: a 0.5 GB headwind. The copies
 | Huge pages | anonymous + `madvise(MADV_HUGEPAGE)` gives 2 MB pages with no privileges; `shmem_enabled` is `never`, so a shared memfd does not; `MAP_HUGETLB` needs `vm.nr_hugepages` reserved, and shared huge pages need `memfd_create(MFD_HUGETLB)` |
 | `userfaultfd` | refused unprivileged (`vm.unprivileged_userfaultfd = 0`); allowed for a holder of **`CAP_SYS_PTRACE`** — take the capability, leave the sysctl hardened |
 | Also present | `VK_EXT_map_memory_placed`, `VK_EXT_pageable_device_local_memory`, `VK_EXT_memory_budget`, `VK_EXT_memory_priority`, buffer device address, descriptor indexing |
+| **Resizable BAR** | **off.** `nvidia-smi -q` reports BAR1 total **256 MiB**, and `lspci` shows Region 1 as 256 M. The 246 MB visible-coherent heap in the row above *is* that window, not a driver choice |
+| PCIe link | capable 32 GT/s ×16, negotiated **16 GT/s ×16** (`LnkSta`, read privileged) — Gen4 speeds, and a link that downclocks when idle, so a single sample is not a measurement |
 
 `setcap` sets `AT_SECURE`, which makes the loader ignore `LD_*`. Harmless for a native binary,
 damaging under Wine — so the privileges and the decision to go native are one decision.
+
+### The window into the card is 256 MB, and that is resizable BAR
+
+The CPU can address **256 MiB of the 12 GB at a time**. Two consequences, in opposite directions.
+
+**The primary route does not care.** A pool in host RAM imported by host pointer never goes through the
+BAR: the card is handed the host pages, which is the whole design. Everything measured so far stands.
+
+**The VRAM tier does.** Getting title data *into* card memory cannot be done by storing to a CPU
+address beyond that window, so the cache is filled by copies or by a placed mapping — not by the
+pointer writes that make the host side cheap. And the reason the inspirations insist on resizable BAR is
+now visible on our own hardware: without it, memory that stays in RAM is read by the card over PCIe,
+and memory in the card is reachable by the CPU only through 256 MB at a time.
+
+It also puts the two boundary rates in a different light. 1.39 GB/s out and 0.04 GB/s in were measured
+across a 246 MB window; the link itself is worth roughly 25 GB/s at Gen4 ×16, so those figures are the
+*window's*, not the bus's, and the inbound number that decides 23.4 versus 42.8 fps should be measured
+again with the mapping pattern the design actually uses rather than assumed from a window-thrashing
+access. It still needs a card allocation, so it waits with the rest of them.
 
 ## Measured
 
