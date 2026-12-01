@@ -119,6 +119,39 @@ descriptors still show the old one. **An imported image holds every level its me
 first mip is a subresource range and none of that exists. The clearest case so far of the copies costing
 code as well as time.
 
+### The layout field: linear is 1, and zero is something else
+
+`D3D12_RESOURCE_DESC.layout` on the console carries the swizzle mode, and the encoding has three cases,
+not two:
+
+| value | meaning |
+| --- | --- |
+| bare `0` | **no mode given — infer one from the flags**: a plain texture becomes a 4 KB swizzle, a depth buffer a 64 KB Z, a render target a 64 KB R |
+| bare `1` | linear |
+| `0x100 \| n` | swizzle `n` explicitly, the low byte passed straight through as the swizzle number |
+
+Both readings agree that **the number for linear is 1**. Our `crates/xg` had `MODE_LINEAR = 0`, so
+`XGSuggestSwizzleMode` answered `0x100` for every streamed texture, believed it had said linear, and logged
+"linear" — while `0x100` asks for swizzle zero, a tiled layout. The title would write textures in tiles and
+our imported image would read them as rows: every streamed texture scrambled, nothing erroring, the
+pipeline healthy, and a launch test spent on pixels.
+
+Now `MODE_LINEAR = 1`, and a test pins the **wire value** rather than the constant — `0x101`, with the mode
+byte asserted as 1 — because the old tests compared against `MODE_LINEAR` itself and so would have passed
+either way. A test that restates the constant it checks is not a test of it.
+
+Two related facts from the same reading, both of which constrain work that has not happened yet:
+
+- **The console's `format` field is not `DXGI_FORMAT`.** Its numbering places `R8_TYPELESS` at 60 and
+  `R8_UNORM` at 61, where DXGI has them at 51 and 52. Any bytes-per-block table written from memory of
+  DXGI would be wrong in a direction that shows up as memory corruption, not as an error. Derive the table
+  or refuse; do not recall it.
+- **Computing a resource's footprint means implementing the console's tiled swizzle layouts**, which is what
+  the reference's `texture` module actually is (dimensions, swizzle, planes, per-level regions). That is
+  why `GetResourceAllocationInfo` is still refused: until the footprint is derived for the formats this
+  title uses, a size that is too small is silent corruption, and a refusal is the only safe answer.
+  `crates/xg` answers the *mode* question; the size question needs the layout table.
+
 
 ### Two build directions, and the command that means each
 

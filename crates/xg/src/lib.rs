@@ -90,8 +90,19 @@ const _: () = assert!(std::mem::offset_of!(ResourceDesc, flags) == 0x30);
 
 /// The bit that says "a swizzle mode follows", as one working implementation spells it.
 const SWIZZLED: u32 = 0x100;
-/// The console library's mode numbers. Zero is the linear one, which is the answer we want most often.
-const MODE_LINEAR: u32 = 0;
+/// The console library's mode numbers.
+///
+/// **Linear is 1, and zero is not linear.** This was assumed the other way round — `MODE_LINEAR = 0`, so
+/// `XGSuggestSwizzleMode` answered `0x100` for a streamed texture and believed it had said linear. The
+/// layout field is decoded elsewhere as: bare `0` means "no mode given, infer one from the flags" (a plain
+/// texture becoming a 4 KB swizzle, a depth buffer a 64 KB Z, a render target a 64 KB R); bare `1` means
+/// linear; and `0x100 | n` carries swizzle `n` explicitly, the low byte passed straight through. Both
+/// readings therefore agree that the *number* for linear is 1, and that `0x100` asks for swizzle zero — a
+/// tiled layout, with the title writing a texture in tiles while our imported image reads it as rows.
+///
+/// Every streamed texture would have sampled as scrambled pixels, which is the kind of failure that eats
+/// a launch test and then several days: the pixels are wrong, the pipeline is fine, and nothing errors.
+const MODE_LINEAR: u32 = 1;
 /// The 64 KiB mode that implementation picks for depth, and the render-target mode respectively.
 const MODE_DEPTH: u32 = 6;
 const MODE_RENDER: u32 = 4;
@@ -313,4 +324,21 @@ mod tests {
         assert_eq!(hr, E_NOTIMPL);
         assert!(p.is_null(), "a refusal must not leave a plausible pointer behind");
     }
+    #[test]
+    fn a_streamed_texture_is_answered_with_the_linear_mode_and_not_with_swizzle_zero() {
+        // The value on the wire, not the constant: MODE_LINEAR was 0, so the exported call answered
+        // 0x100 — swizzle zero, a tiled layout — while the log cheerfully reported "linear", and every
+        // streamed texture would have been written in tiles and read as rows.
+        let mut d = desc(3, 0);
+        d.width = 512;
+        d.height = 512;
+        let mut out = 0xFFFF_FFFFu32;
+        // SAFETY: both are ours and non-null.
+        let hr = unsafe { XGSuggestSwizzleMode(&d, 0, &mut out) };
+        assert_eq!(hr, S_OK);
+        assert_eq!(out & 0xFF, 1, "the mode byte for linear is 1");
+        assert_eq!(out, 0x101, "0x100 is swizzle zero: tiled, and scrambled pixels");
+        assert_eq!(out & 0x100, 0x100, "and the bit that says a mode was actually given");
+    }
+
 }
