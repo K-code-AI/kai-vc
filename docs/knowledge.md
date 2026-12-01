@@ -180,6 +180,13 @@ title will be told, tools memory reads unavailable, and `XMemAllocDefault` retur
 address with both ends of it holding what was written — which is the only check in the list that cannot
 be satisfied by a stub. Use a private `WINEPREFIX`, not the owner's.
 
+`crates/com` has one too, and it is the one that matters most, because our own tests call a Rust function
+directly while the title never will: it reads the first word of an object as a table address, reads a slot and
+calls it. Under Wine a separate process does exactly that and the counts come out exact — AddRef 2, a successful
+`QueryInterface(IUnknown)` returning the same pointer, an unknown interface refused with a null out pointer, four
+releases too many stopping at zero without freeing a `static`. One trap: the library target is named `kaicom`,
+because Windows and Wine both have their own `com.dll` and `LoadLibraryA` may answer with the system one.
+
 `crates/d3d12x` has the same shape (`--example probe`) and one result worth keeping: the address range it hands
 the title comes from `GetSystemInfo` with the struct declared by hand, and under Wine the call returned
 `0x10000..=0x7ffffffeffff` — the queried value, not the built-in fallback of `0x7fffffffffff`, which is how
