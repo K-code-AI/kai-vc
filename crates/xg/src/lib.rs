@@ -414,6 +414,23 @@ fn depth_stencil(format: u32) -> bool {
     matches!(format, 19..=22 | 44..=47)
 }
 
+/// The alignment every resource must start on, which is what `GetResourceAllocationInfo` answers with and
+/// therefore what the title believes it may rely on.
+///
+/// This is the console's number, not PC D3D12's (the PC default is the same 64 KiB for textures but is
+/// reached differently and is not what this title was built against), and it is stated **once, here**, because
+/// two separate components have to agree on it and the disagreement is silent:
+///
+/// - the device answers slot 25 with it, so the title rounds every resource's size up to it and puts the next
+///   resource at the next multiple of it;
+/// - the pool must place on it, or **the title's own arithmetic overflows the granule we handed out** — a
+///   resource promised 64 KiB that we placed in a 4 KiB granule will be written past its end into whatever the
+///   pool placed next, which is a corrupted texture with no error anywhere.
+///
+/// A pool may place on a *coarser* granule and remain correct, because the title only ever starts a resource
+/// on a multiple of this. It may not place on a finer one.
+pub const DEFAULT_RESOURCE_ALIGNMENT: u64 = 64 << 10;
+
 /// How much room this resource takes when we answer it with a linear layout, and `None` when we cannot say.
 ///
 /// This is the answer `GetResourceAllocationInfo` gives. It is the measured `LINEAR` rule applied through

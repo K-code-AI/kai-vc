@@ -7,3 +7,4 @@ description = "The unified memory pool: one range of host addresses the title be
 
 [dependencies]
 libc.workspace = true
+xg = { path = "../xg" }

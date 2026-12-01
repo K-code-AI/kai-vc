@@ -306,8 +306,11 @@ pub struct AllocationInfo {
     pub alignment: u64,
 }
 
-/// The console's default resource alignment, and the answer we give to every resource.
-const DEFAULT_ALIGNMENT: u64 = 64 << 10;
+/// The console's default resource alignment: the number in [`xg::DEFAULT_RESOURCE_ALIGNMENT`], which the pool
+/// is obliged to place on too. Named locally so the arithmetic below reads naturally; **defined once in
+/// `xg`** so slot 25's answer and the pool's granule cannot drift apart — see that constant for what happens
+/// if they do.
+const DEFAULT_ALIGNMENT: u64 = xg::DEFAULT_RESOURCE_ALIGNMENT;
 
 /// Slot 25. How big is this resource, and what must it start on.
 ///

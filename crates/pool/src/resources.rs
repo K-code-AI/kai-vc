@@ -62,7 +62,22 @@ pub struct Resources {
 }
 
 impl Resources {
+    /// A pool laid out for a title that was told its resources start on
+    /// [`xg::DEFAULT_RESOURCE_ALIGNMENT`] — the alignment device slot 25 answers with.
+    ///
+    /// This is the constructor the host layer should use, and the reason it exists: the number a title rounds
+    /// its resource sizes to and the granule we actually place on are the **same number from the same place**,
+    /// so a pool cannot be built that is finer than the promise without going out of its way to call
+    /// [`Resources::new`] with an alignment of its own. Placing finer than the promise is not a conservative
+    /// choice: the title writes the size it was told, which runs past a small granule into the next resource.
+    pub fn for_title(base: usize, len: usize, watch: usize) -> Resources {
+        Self::new(base, len, xg::DEFAULT_RESOURCE_ALIGNMENT as usize, watch)
+    }
+
     /// A pool of `len` bytes at `base`, placing on `place_align` and watched in `watch`-sized pages.
+    ///
+    /// Prefer [`Resources::for_title`]. This is the general form, and the caller is responsible for the rule
+    /// stated there: `place_align` must be at least the alignment the title was promised.
     pub fn new(base: usize, len: usize, place_align: usize, watch: usize) -> Resources {
         debug_assert!(place_align.is_power_of_two() && watch.is_power_of_two());
         debug_assert!(
@@ -200,9 +215,23 @@ impl Resources {
 mod tests {
     use super::*;
 
-    /// The pool as the title sees it: 8 GiB at 0, placements on 64 KiB, watched in 2 MiB pages.
+    /// The pool as the title sees it: 8 GiB at 0, placements on the alignment slot 25 answers with, watched in
+    /// 2 MiB pages.
     fn pool() -> Resources {
-        Resources::new(0, 8 << 30, 64 << 10, 2 << 20)
+        Resources::for_title(0, 8 << 30, 2 << 20)
+    }
+
+    #[test]
+    fn the_pool_places_on_the_alignment_the_title_was_promised() {
+        // The drift this test is against is not arithmetic but coupling: slot 25 answers one number and the
+        // pool places on another, which corrupts a texture without an error anywhere. Both sides now read
+        // `xg::DEFAULT_RESOURCE_ALIGNMENT`, so this asserts the *behaviour* rather than a repeated literal.
+        let mut p = pool();
+        let a = p.reserve(1).unwrap();
+        let b = p.reserve(1).unwrap();
+        assert_eq!(a.len, xg::DEFAULT_RESOURCE_ALIGNMENT as usize);
+        assert_eq!(b.base - a.base, xg::DEFAULT_RESOURCE_ALIGNMENT as usize);
+        assert!(b.base.is_multiple_of(xg::DEFAULT_RESOURCE_ALIGNMENT as usize));
     }
 
     #[test]

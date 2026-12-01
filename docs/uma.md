@@ -913,6 +913,31 @@ using a render pass with zero attachments. Its proof comes from the unvalidated 
 a real render pass, because a layer that dies under validation is a layer that cannot be developed with validation
 on, and that is a tax on every later change.
 
+## The pool's two granularities, and the number the title was promised
+
+`crates/pool` places resources on **64 KiB** and watches memory in **2 MiB** pages, and the two numbers answer
+to different authorities. The watch granule is ours: at 4 KiB, write-protecting a pool of several gigabytes is a
+fault storm, and 2 MiB is what makes the fault count track the title's real traffic instead of its byte count.
+
+The placement granule is **not** ours to choose. Device slot 25, `GetResourceAllocationInfo`, answers every
+resource with an alignment, and a title uses that number twice over: it rounds each resource's size up to it and
+it starts each resource on a multiple of it. A pool that places on something *finer* is not being conservative —
+the title writes the size it was told, which runs past the small granule into whatever the pool placed next.
+That is a corrupted texture with no error anywhere in the log. Placing on something **coarser** is fine, because
+the title never starts a resource except on a multiple of the promise.
+
+So the number is stated once, in `xg::DEFAULT_RESOURCE_ALIGNMENT`, in the crate that already owns what a
+resource *is*:
+
+- `crates/device` answers slot 25 with it;
+- `pool::Resources::for_title(base, len, watch)` places on it, and is the constructor the host layer is meant to
+  call — `Resources::new` remains the general form for experiments and carries the obligation in its doc;
+- a pool test asserts the **behaviour** matches: reserve twice, and the second resource's base must sit exactly
+  one promised alignment along.
+
+Before this, both sides carried their own `64 << 10` literal and nothing connected them, which is the kind of
+agreement that survives review and fails on screen.
+
 ## Open
 
 1. **Scale and shape, not mechanism.** The memory mechanism is now demonstrated end to end —
