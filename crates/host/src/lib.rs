@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use pool::{Locality, Pool, HUGE};
 use resident::{FrameReport, Model, Residency, Tier};
-use watch::scan::Scan;
+use watch::{scan::Scan, Dirty};
 
 /// What one frame cost and changed. This is the row the ordinary log writes.
 /// The dimensions `xg` reads as textures: 2 is 1D and 3 is 2D, which is where the console puts them too.
@@ -63,6 +63,9 @@ pub struct FrameLine {
 	/// [`Host::adopt`]. Zero with a title that has created resources is not "nothing happened" — it means the
 	/// seam is not wired, which is why it is printed rather than logged.
 	pub placed: usize,
+	/// Ranges the watch refused to answer, whose writes were counted without being seen. Non-zero means the
+	/// dirty numbers on this line are a floor and not a measurement.
+	pub unseen: usize,
 	/// Whether the pool is being watched. Unwatched is a degraded mode, not a normal one, and it
 	/// belongs in every line while it lasts.
 	pub watched: bool,
@@ -73,7 +76,7 @@ impl std::fmt::Display for FrameLine {
 		write!(
 			f,
 			"frame {:>6}: host {:>7.1} us | bound {:>4} | placed {:>4} | dirty {:>4} pages {:>5} MB | \
-			 moves {} ({:>4} KB) | considered {:>4} | not copied {:>6.1} MB | watch {}",
+			 moves {} ({:>4} KB) | considered {:>4} | not copied {:>6.1} MB | unseen {:>3} | watch {}",
 			self.frame,
 			self.host.as_secs_f64() * 1e6,
 			self.bound,
@@ -84,6 +87,7 @@ impl std::fmt::Display for FrameLine {
 			self.boundary_bytes / 1024,
 			self.considered,
 			self.not_copied as f64 / (1 << 20) as f64,
+			self.unseen,
 			if self.watched { "scan" } else { "NONE" }
 		)
 	}
@@ -101,6 +105,8 @@ pub struct Host {
 	dirty_bytes: usize,
 	/// Ranges bound since the last frame, for the count in the line.
 	bound: usize,
+	/// Ranges the watch refused to answer. See [`Host::wrote_in_the_dark`].
+	unseen: usize,
 	/// Host bookkeeping accumulated across the frame, not just at its end: the scan happens where
 	/// the card is told about a resource, so timing only `end_frame` would hide nearly all of it.
 	host_work: Duration,
@@ -147,6 +153,7 @@ impl Host {
 			declared: Vec::new(),
 			adopted: std::collections::HashMap::new(),
 			placed: 0,
+			unseen: 0,
 			not_copied: 0,
 			frame: 0,
 		}
@@ -269,7 +276,15 @@ impl Host {
 			// take, not dirty: asking without re-arming leaves every written page unprotected and
 			// therefore reported again on every later frame, which would tell residency that a page
 			// written once a second is written every frame, and talk it out of a copy it should make.
-			let dirty = scan.take(addr, len).unwrap_or_default();
+			// A refused scan is not a clean range: it goes to `wrote_in_the_dark`, which counts the whole
+			// range as written. What was here was `unwrap_or_default()`.
+			let dirty = match scan.take(addr, len) {
+				Ok(dirty) => dirty,
+				Err(why) => {
+					self.wrote_in_the_dark(addr, len, tier, &why);
+					Vec::new()
+				}
+			};
 			if !dirty.is_empty() {
 				// Pages counted per range, not as one division of the total: a scan can report two separate
 				// runs, and dividing their sum rounds the pair down once instead of each. This was changed by
@@ -282,6 +297,31 @@ impl Host {
 			}
 		}
 		self.host_work += start.elapsed();
+	}
+
+	/// A range the watch could not be asked about, reported as written rather than as clean.
+	///
+	/// What this file did before was `unwrap_or_default()`, which turns an ioctl failure into "nothing was
+	/// written here". For a resource the card samples in place that is harmless — there is no copy to go
+	/// stale. For one promoted to a device-local copy it is the silent failure the reference line also had
+	/// to fix: the CPU writes, the copy is never refreshed, and the picture keeps the old bytes with no log
+	/// line anywhere saying so. Understating a write buys a wrong image; overstating one buys a copy nobody
+	/// needed. That trade is not close, so the whole range is marked written, counted, and the first refusal
+	/// says out loud why the dirty numbers from here on are a floor rather than a measurement.
+	///
+	/// The same shape as Victory's #2455, "a page whose alias cannot be guarded stays changed": where a
+	/// guard could not be placed, the page stays in the changed set instead of leaving it.
+	fn wrote_in_the_dark(&mut self, addr: usize, len: usize, tier: Option<Tier>, why: &io::Error) {
+		if self.unseen == 0 {
+			eprintln!(
+				"host: the watch refused a range ({why}); every range it cannot answer is now counted as written"
+			);
+		}
+		self.unseen += 1;
+		self.dirty_pages += len / HUGE;
+		self.dirty_bytes += len;
+		self.credit(tier, len);
+		self.resident.note_written(&[Dirty { addr, len }]);
 	}
 
 	/// A write made by the CPU that the watch could not see, because there is no watch. Ignored when
@@ -318,6 +358,7 @@ impl Host {
 			boundary_bytes: copied_bytes,
 			considered,
 			placed: std::mem::take(&mut self.placed),
+			unseen: std::mem::take(&mut self.unseen),
 			not_copied: std::mem::replace(&mut self.not_copied, 0),
 			watched: self.watch.is_some(),
 		};
@@ -480,6 +521,23 @@ mod tests {
 			0,
 			"and the number belongs to one frame, not to the run"
 		);
+	}
+
+	#[test]
+	fn a_range_the_watch_could_not_answer_is_counted_as_written() {
+		let mut host = Host::map(8 * HUGE, Model::default()).expect("map");
+		let base = host.pool().addr();
+		host.register(base, 4 * HUGE, 1 << 20, Locality::Scattered);
+		let tier = host.resident.tier_of(base);
+		// The refusal path, reached the only way a test can reach it without breaking the kernel: the
+		// helper that a refused scan calls. The claim under test is that a range nobody could ask about
+		// is counted as written, not as clean.
+		host.wrote_in_the_dark(base, 2 * HUGE, tier, &io::Error::from_raw_os_error(1));
+		let line = host.end_frame();
+		assert_eq!(line.unseen, 1, "the line says one range was guessed");
+		assert_eq!(line.dirty_bytes, 2 * HUGE, "the whole range counts, not the part we might have seen");
+		assert_eq!(line.not_copied, 2 * HUGE, "and a resource sampled in place still crosses nothing");
+		assert_eq!(host.end_frame().unseen, 0, "the count belongs to one frame");
 	}
 
 	#[test]
