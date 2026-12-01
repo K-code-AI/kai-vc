@@ -90,9 +90,34 @@ Two consequences worth designing around:
   have to fall back to a copy, and the per-kind table should say so per kind rather than discover it in
   the first play session.
 
-The signature of `CreatePlacedSRV` is deliberately not written here: it was not read off the reference
-before this was, and a guessed parameter list in a document is worse than none. Read
-`descriptor::create_placed_srv` when the descriptor layer is built.
+**The signature, now read** — and it is not the shape the slot number suggests:
+
+```c
+void CreatePlacedSRV(this, const uint32_t resource[14], const uint32_t view[16], uint64_t handle);
+void CreatePlacedUAV(this, const uint32_t resource[14], const uint32_t view[16], uint64_t handle);
+```
+
+Three consequences, none visible from the table:
+
+- **There is no return value.** A refusal cannot be expressed, so this is not somewhere the layer can
+  export the name and decline the work the way `crates/xcrd` and the root-signature deserializer are
+  declined. Either the view ends up right or it is silently wrong, and wrong arrives as a misdrawn frame
+  with no error to follow. The cheapest door in the table carries the highest bar.
+- **The 14 words are the `RESOURCE_DESC` itself** — 56 bytes, the structure slot 133 takes by pointer — so
+  the two front doors are one implementation problem: one description decoder serves
+  `CreateResourceAtAddress`, `CreatePlacedSRV` and `CreatePlacedUAV`. Word 0 is the dimension tag, and a
+  buffer is the case that is not a texture.
+- **The result lands in a descriptor handle**, a `u64`, with the words **kept raw** and interpreted at draw
+  time (`View::Placed(is_uav, resource_words, view_words)` in the reference). Decoding late takes the cost
+  off the streaming path and puts it on a frame that caches the answer anyway. Worth copying.
+
+And one thing the reference has to do here that our design does not: a placed view can **start at a mip
+level other than zero**, and because the reference copies a placed texture into a host resource, that copy
+can lack a level a later view asks for. Its answer is machinery — `want_level`, a `REPLACED` list, a `HELD`
+byte counter, a `KNOWN` cache keyed by `(description, first mip)` — to rebuild and swap the copy while
+descriptors still show the old one. **An imported image holds every level its memory holds**, so a non-zero
+first mip is a subresource range and none of that exists. The clearest case so far of the copies costing
+code as well as time.
 
 
 ### Two build directions, and the command that means each
