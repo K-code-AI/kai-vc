@@ -139,6 +139,7 @@ static PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines;
 static PFN_vkCreateCommandPool vkCreateCommandPool;
 static PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
 static PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+static PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
 static PFN_vkEndCommandBuffer vkEndCommandBuffer;
 static PFN_vkCmdBeginRenderPass vkCmdBeginRenderPass;
 static PFN_vkCmdEndRenderPass vkCmdEndRenderPass;
@@ -204,6 +205,13 @@ int main(void) {
     q.pQueuePriorities = &prio;
     const char *dexts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
     VkDeviceCreateInfo d = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    /* The fragment stage writes a storage image. That is a feature, and the driver built the pipeline
+     * without it enabled — VUID-RuntimeSpirv-NonWritable-06340 says every fragment-stage storage write
+     * needs either the feature or a NonWritable decoration. */
+    VkPhysicalDeviceFeatures feats = {0};
+    feats.fragmentStoresAndAtomics = VK_TRUE;
+
+    d.pEnabledFeatures = &feats;
     d.queueCreateInfoCount = 1;
     d.pQueueCreateInfos = &q;
     d.enabledExtensionCount = 1;
@@ -240,6 +248,7 @@ int main(void) {
     G(vkCreateCommandPool);
     G(vkAllocateCommandBuffers);
     G(vkBeginCommandBuffer);
+    G(vkCmdPipelineBarrier);
     G(vkEndCommandBuffer);
     G(vkCmdBeginRenderPass);
     G(vkCmdEndRenderPass);
@@ -294,7 +303,10 @@ int main(void) {
            (unsigned)(SPAN >> 10), type);
 
     /* Two resources, one allocation, different offsets — the pool in two lines. */
+    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.pNext = &emi;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R32_UINT;
     ii.extent = (VkExtent3D){IMG_W, IMG_H, 1};
@@ -303,9 +315,9 @@ int main(void) {
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImage src;
     if (vkCreateImage(device, &ii, NULL, &src) != VK_SUCCESS) {
         printf("FAIL  a LINEAR R32_UINT sampled image will not be made: the CPU's bytes could not be read\n"
@@ -510,6 +522,9 @@ int main(void) {
     vkUpdateDescriptorSets(device, 2, w, 0, NULL);
 
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    /* Re-recording one command buffer per frame is what the spikes do; without this flag that is an
+     * implicit reset, which the pool has not agreed to (VUID-vkBeginCommandBuffer-commandBuffer-00050). */
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpi.queueFamilyIndex = 0;
     VkCommandPool cp;
     vkCreateCommandPool(device, &cpi, NULL, &cp);
@@ -528,6 +543,13 @@ int main(void) {
 
         VkCommandBufferBeginInfo beg = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &beg);
+        /* The bytes in these images were authored by the CPU, so the layout change has to be one that
+         * preserves contents: UNDEFINED would let the driver discard them, which on an import is nothing to
+         * discard but a promise we should not be relying on. PREINITIALIZED requires TRANSFER_SRC in the
+         * usage, and it is equivalent to GENERAL once the image exists. */
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                             2, (VkImageMemoryBarrier[]){{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, src, (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst, (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}});
+
         VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = render_pass;
         rb.framebuffer = fb;

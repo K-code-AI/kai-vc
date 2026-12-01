@@ -872,6 +872,47 @@ Also measured: `minImportedHostPointerAlignment` is **4096 B** on this driver, n
 for page alignment of the pointer we hand it. Huge pages remain our own business (they are what keeps the watch
 cheap), not an import requirement.
 
+## What the host spikes were getting away with
+
+`host-buffer.c` was written under `VK_LAYER_KHRONOS_validation` and the three spikes before it had not been. Running
+the older ones under the layer turned up that their proofs rested on driver tolerance in five places. All four
+spikes — `host-frame`, `host-write-image`, `host-lod`, `host-buffer` — now carry the fixes and are **clean under
+validation apart from the object leaks a spike deliberately leaves at exit**, and all four still print PROVEN.
+
+- **External handle types.** A resource bound to imported host memory must declare them
+  (`VkExternalMemoryImageCreateInfo`, `VkExternalMemoryBufferCreateInfo`); VUID-vkBindImageMemory-memory-02989 and
+  VUID-vkBindBufferMemory-memory-02985. NVIDIA accepted them missing.
+- **Command pool flags.** Re-recording one command buffer per frame is an implicit reset, which the pool has to
+  agree to (VUID-vkBeginCommandBuffer-commandBuffer-00050).
+- **`fragmentStoresAndAtomics`.** Writing a storage image from the fragment stage is a *feature*; the driver built
+  the pipelines without it (VUID-RuntimeSpirv-NonWritable-06340).
+- **Descriptor indexing.** `host-lod`'s per-fragment choice between images declares
+  `RuntimeDescriptorArray` and `SampledImageArrayNonUniformIndexing`. Neither was enabled. The mip-chain result is
+  real, and it is now real *and* enabled.
+- **`initialLayout`** may not be `GENERAL`.
+
+**The last one has a consequence for the design, not just for the spikes.** The obvious replacement for `GENERAL`
+is `PREINITIALIZED`, the layout whose whole purpose is "the bytes in here are already authored, keep them". For an
+image over an imported handle that is **forbidden**: VUID-VkImageCreateInfo-pNext-01443 says that with a non-zero
+external `handleType`, `initialLayout` must be `UNDEFINED` — and `UNDEFINED` is the spec's permission to treat the
+contents as garbage. So:
+
+> An image created over memory the title has already filled cannot promise, under the spec, to still hold what the
+> title wrote.
+
+On this driver the bytes survive — every spike depends on it and they pass. But the safe ordering, which the layer
+should adopt rather than discover at first launch, is to create the image **at reservation time, before the title
+has written to those pages**, so that no promise about pre-existing content is ever being made. That is exactly what
+`CreateResourceAtAddress` threatens, since there the bytes are already there. Where the ordering cannot be honoured,
+prefer a **buffer**: the rule above is about images, and the vertex-path spike shows the buffer path is the one that
+carries the traffic anyway.
+
+One open oddity, recorded rather than smoothed over: `host-buffer` **crashes inside the validation layer**
+(deterministic, no message, still crashes with `object_lifetimes` and `gpuav` disabled), and it is the only spike
+using a render pass with zero attachments. Its proof comes from the unvalidated run. Worth revisiting when we build
+a real render pass, because a layer that dies under validation is a layer that cannot be developed with validation
+on, and that is a tax on every later change.
+
 ## Open
 
 1. **Scale and shape, not mechanism.** The memory mechanism is now demonstrated end to end —

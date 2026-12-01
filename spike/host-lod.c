@@ -129,6 +129,7 @@ static PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines;
 static PFN_vkCreateCommandPool vkCreateCommandPool;
 static PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
 static PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+static PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
 static PFN_vkEndCommandBuffer vkEndCommandBuffer;
 static PFN_vkCmdBeginRenderPass vkCmdBeginRenderPass;
 static PFN_vkCmdEndRenderPass vkCmdEndRenderPass;
@@ -191,6 +192,21 @@ int main(void) {
     q.pQueuePriorities = &prio;
     const char *dexts[] = {VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
     VkDeviceCreateInfo d = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    /* The fragment stage writes a storage image. That is a feature, and the driver built the pipeline
+     * without it enabled — VUID-RuntimeSpirv-NonWritable-06340 says every fragment-stage storage write
+     * needs either the feature or a NonWritable decoration. */
+    VkPhysicalDeviceFeatures feats = {0};
+    feats.fragmentStoresAndAtomics = VK_TRUE;
+
+    /* The shader picks an image per fragment out of an array, which is not the plain case: it declares
+     * RuntimeDescriptorArray and SampledImageArrayNonUniformIndexing, and those are features. The driver
+     * built the shader without them being enabled, which is tolerance, not conformance. */
+    VkPhysicalDeviceDescriptorIndexingFeatures dif = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+    dif.runtimeDescriptorArray = VK_TRUE;
+    dif.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    d.pNext = &dif;
+    d.pEnabledFeatures = &feats;
     d.queueCreateInfoCount = 1;
     d.pQueueCreateInfos = &q;
     d.enabledExtensionCount = 1;
@@ -227,6 +243,7 @@ int main(void) {
     G(vkCreateCommandPool);
     G(vkAllocateCommandBuffers);
     G(vkBeginCommandBuffer);
+    G(vkCmdPipelineBarrier);
     G(vkEndCommandBuffer);
     G(vkCmdBeginRenderPass);
     G(vkCmdEndRenderPass);
@@ -286,7 +303,10 @@ int main(void) {
 
     /* Four resources, one allocation: three levels of a chain the driver would not give us as one image,
      * and the output the CPU reads. Each level is its own `VkImage`, at its own offset. */
+    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.pNext = &emi;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R32_UINT;
     ii.mipLevels = 1;
@@ -294,7 +314,7 @@ int main(void) {
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VkImage lvl[LEVELS];
     VkImageView lvl_view[LEVELS];
@@ -306,7 +326,7 @@ int main(void) {
     printf("ok    levels inside one import:");
     for (uint32_t i = 0; i < LEVELS; i++) {
         ii.extent = (VkExtent3D){LEVEL_DIM[i], LEVEL_DIM[i], 1};
-        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (vkCreateImage(device, &ii, NULL, &lvl[i]) != VK_SUCCESS ||
             vkBindImageMemory(device, lvl[i], mem, LEVEL_OFF[i]) != VK_SUCCESS) {
             printf("FAIL  level %u (%ux%u at %llu) will not bind into the import\n", i, LEVEL_DIM[i],
@@ -489,6 +509,9 @@ int main(void) {
     vkUpdateDescriptorSets(device, 2, w, 0, NULL);
 
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    /* Re-recording one command buffer per frame is what the spikes do; without this flag that is an
+     * implicit reset, which the pool has not agreed to (VUID-vkBeginCommandBuffer-commandBuffer-00050). */
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpi.queueFamilyIndex = 0;
     VkCommandPool cp;
     vkCreateCommandPool(device, &cpi, NULL, &cp);
@@ -510,6 +533,24 @@ int main(void) {
     for (uint32_t base_pick = 0; base_pick < LEVELS && !failures; base_pick++) {
         VkCommandBufferBeginInfo beg = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         vkBeginCommandBuffer(cmd, &beg);
+        /* Same rule as the other host spikes: PREINITIALIZED preserves the CPU's bytes, UNDEFINED does not
+         * promise to. One barrier for the whole level array plus the output image. */
+        VkImageMemoryBarrier br[LEVELS + 1];
+        for (unsigned i = 0; i < LEVELS; i++) {
+            br[i] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0,
+                                           VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                           VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
+                                           VK_QUEUE_FAMILY_IGNORED, lvl[i],
+                                           (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        }
+        br[LEVELS] = (VkImageMemoryBarrier){VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0,
+                                            VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                            VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED,
+                                            VK_QUEUE_FAMILY_IGNORED, out_img,
+                                            (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, NULL, 0, NULL, LEVELS + 1, br);
+
         VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rb.renderPass = render_pass;
         rb.framebuffer = fb;

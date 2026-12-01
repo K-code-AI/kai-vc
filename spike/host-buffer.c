@@ -324,9 +324,12 @@ int main(void) {
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
-    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
-    /* GENERAL is not a legal initialLayout — only UNDEFINED, PREINITIALIZED and (2024) ZERO_INITIALIZED
-     * are. The transition to GENERAL belongs in the command buffer instead. */
+    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    /* GENERAL is not a legal initialLayout, and for an image over an imported handle the spec leaves only
+     * UNDEFINED (VUID-VkImageCreateInfo-pNext-01443: with a non-zero external handleType, initialLayout must
+     * be UNDEFINED). So PREINITIALIZED — the layout that promises to keep the CPU's bytes — is not available
+     * to us at all. That is a design constraint, not a spike detail: an image created over memory the title
+     * already filled may be treated as empty by a driver that reads the spec. */
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage out;
     if (vkCreateImage(device, &ii, NULL, &out) != VK_SUCCESS) {

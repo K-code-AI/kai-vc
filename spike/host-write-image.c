@@ -137,6 +137,7 @@ static PFN_vkCreateComputePipelines vkCreateComputePipelines;
 static PFN_vkCreateCommandPool vkCreateCommandPool;
 static PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers;
 static PFN_vkBeginCommandBuffer vkBeginCommandBuffer;
+static PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier;
 static PFN_vkEndCommandBuffer vkEndCommandBuffer;
 static PFN_vkCmdBindPipeline vkCmdBindPipeline;
 static PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets;
@@ -262,6 +263,7 @@ int main(int argc, char **argv) {
     D(vkCreateCommandPool);
     D(vkAllocateCommandBuffers);
     D(vkBeginCommandBuffer);
+    D(vkCmdPipelineBarrier);
     D(vkEndCommandBuffer);
     D(vkCmdBindPipeline);
     D(vkCmdBindDescriptorSets);
@@ -345,7 +347,10 @@ int main(int argc, char **argv) {
 
     /* A LINEAR image in GENERAL layout, so no transition is needed and none is done: the whole question is
      * whether the driver will let a shader store into host memory laid out as rows the CPU can walk. */
+    VkExternalMemoryImageCreateInfo emi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.pNext = &emi;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R32_UINT;
     ii.extent = (VkExtent3D){IMG_W, IMG_H, 1};
@@ -353,9 +358,9 @@ int main(int argc, char **argv) {
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
-    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img;
     VkResult br = vkCreateImage(device, &ii, NULL, &img);
     if (br != VK_SUCCESS) {
@@ -460,6 +465,9 @@ int main(int argc, char **argv) {
         vkUpdateDescriptorSets(device, 1, &w, 0, NULL);
 
         VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    /* Re-recording one command buffer per frame is what the spikes do; without this flag that is an
+     * implicit reset, which the pool has not agreed to (VUID-vkBeginCommandBuffer-commandBuffer-00050). */
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cpi.queueFamilyIndex = 0;
         VkCommandPool cmd_pool;
         vkCreateCommandPool(device, &cpi, NULL, &cmd_pool);
@@ -477,6 +485,13 @@ int main(int argc, char **argv) {
         for (int pass = 0; pass < 2; pass++) {
             VkCommandBufferBeginInfo beg = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             vkBeginCommandBuffer(cb, &beg);
+        /* The bytes in these images were authored by the CPU, so the layout change has to be one that
+         * preserves contents: UNDEFINED would let the driver discard them, which on an import is nothing to
+         * discard but a promise we should not be relying on. PREINITIALIZED requires TRANSFER_SRC in the
+         * usage, and it is equivalent to GENERAL once the image exists. */
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL,
+                             1, (VkImageMemoryBarrier[]){{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}});
+
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0, 1, &set, 0, NULL);
             vkCmdPushConstants(cb, pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &seeds[pass]);
