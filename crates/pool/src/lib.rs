@@ -94,13 +94,94 @@ pub struct MapHint {
     /// mapping silently is how a layer ends up corrupting its own loader.
     pub force: bool,
     /// Ask for 2 MB pages as the mapping is made rather than afterwards.
+    ///
+    /// Ignored when [`MapHint::hugetlb`] is granted, because that memory needs no asking.
     pub huge: bool,
+    /// Take the pool from the machine's **reserved** huge pages (`MAP_HUGETLB`) instead of persuading
+    /// ordinary anonymous memory to be promoted.
+    ///
+    /// This is the difference between huge pages we can watch and huge pages we only assume. Measured
+    /// 2026-12-01: registering an anonymous range for `UFFDIO_WRITEPROTECT` leaves the kernel with no
+    /// transparent huge pages in it at all - 112 MB of `AnonHugePages` became 0 - while a `MAP_HUGETLB`
+    /// range keeps `KernelPageSize: 2048 kB` through the same registration and reports writes one whole
+    /// 2 MB page at a time. See `docs/uma.md`.
+    ///
+    /// Off by default because it is not ours to grant: it needs `vm.nr_hugepages` reserved before the
+    /// process starts, which is a privileged installation step. Asked for and unavailable, `map` says so
+    /// and falls back rather than failing, because a box with no reservation is a box we still run on.
+    pub hugetlb: bool,
 }
 
 impl Default for MapHint {
     fn default() -> Self {
-        Self { at: None, force: false, huge: true }
+        Self { at: None, force: false, huge: true, hugetlb: false }
     }
+}
+
+/// How the pool's memory is backed, as the kernel made it rather than as we asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backing {
+    /// Ordinary anonymous memory, asked afterwards to use transparent huge pages. The kernel may never
+    /// give them, and a write-protect watch over such a range splits the ones it finds.
+    AnonThp,
+    /// Reserved huge pages, which stay 2 MB wide under the watch.
+    Hugetlb,
+}
+
+impl Backing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnonThp => "anon+THP",
+            Self::Hugetlb => "hugetlb",
+        }
+    }
+}
+
+/// Whether the machine has any huge pages reserved at all. Read fresh rather than cached, because it
+/// is a sysctl someone can change between runs and it decides whether asking for
+/// [`MapHint::hugetlb`] is a plan or a wish.
+pub fn hugetlb_reserved() -> bool {
+    std::fs::read_to_string("/proc/sys/vm/nr_hugepages")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0)
+}
+
+/// Map `len` bytes with `flags | MAP_PRIVATE | MAP_ANONYMOUS`, taking the reserved huge pages first
+/// when asked and falling back to ordinary anonymous memory with a printed reason.
+///
+/// The fallback is deliberate. Refusing to start on a box whose operator never ran the reservation
+/// would make the layer unusable, and silently running on 4 KB pages would make it slow in a way
+/// nobody could see; one line on stderr, once per pool, is the only honest option left.
+///
+/// # Safety
+///
+/// Passes `at` and `len` straight to `mmap`; the caller is responsible for the range being one it may
+/// take and for `len` being a multiple of the huge page size when `hugetlb` is set.
+unsafe fn map_backed(
+    at: *mut libc::c_void,
+    len: usize,
+    flags: libc::c_int,
+    hugetlb: bool,
+) -> io::Result<(*mut libc::c_void, Backing)> {
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let anon = flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    if hugetlb {
+        let got = unsafe { libc::mmap(at, len, prot, anon | libc::MAP_HUGETLB, -1, 0) };
+        if got != libc::MAP_FAILED {
+            return Ok((got, Backing::Hugetlb));
+        }
+        eprintln!(
+            "pool: reserved huge pages refused ({}); falling back to anonymous memory, where a \
+             write-protect watch splits the huge pages it finds and reports in 4 KB pieces",
+            io::Error::last_os_error()
+        );
+    }
+    let got = unsafe { libc::mmap(at, len, prot, anon, -1, 0) };
+    if got == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((got, Backing::AnonThp))
 }
 
 /// A range of our address space, 2 MB aligned, that the card can be pointed at.
@@ -111,6 +192,9 @@ pub struct Pool {
     /// The aligned range in use, which is what the card is given.
     addr: usize,
     len: usize,
+    /// Which mapping we are holding: the reserved huge pages, or anonymous memory that may or may not
+    /// have been promoted. Reported, never assumed - see [`Pool::backing`].
+    backing: Backing,
 }
 
 unsafe impl Send for Pool {}
@@ -135,19 +219,8 @@ impl Pool {
             } else {
                 libc::MAP_FIXED_NOREPLACE
             };
-            let got = unsafe {
-                libc::mmap(
-                    at as *mut libc::c_void,
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    flags | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if got == libc::MAP_FAILED {
-                return Err(io::Error::last_os_error());
-            }
+            let (got, backing) =
+                unsafe { map_backed(at as *mut libc::c_void, len, flags, hint.hugetlb)? };
             if got as usize != at {
                 return Err(io::Error::other("the kernel moved a fixed mapping",
                 ));
@@ -157,8 +230,11 @@ impl Pool {
                 base_len: len,
                 addr: at,
                 len,
+                backing,
             };
-            if hint.huge {
+            // Only anonymous memory needs asking. `madvise(MADV_HUGEPAGE)` over a hugetlb mapping would
+            // answer with an error that reads like our failure rather than as work never needed.
+            if hint.huge && backing == Backing::AnonThp {
                 pool.request_huge();
             }
             return Ok(pool);
@@ -167,19 +243,8 @@ impl Pool {
         // Ask for slack so the start can be aligned up, then use the aligned window inside it.
         // Trimming the slack with munmap would split the mapping and, with it, the promotion.
         let raw_len = len + HUGE;
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                raw_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        let (raw, backing) =
+            unsafe { map_backed(std::ptr::null_mut(), raw_len, 0, hint.hugetlb)? };
         let addr = (raw as usize).next_multiple_of(HUGE);
         // Trim the slack. Leaving it would keep our range inside a wider VMA, which makes the
         // kernel's own accounting in smaps impossible to attribute to us - and a pool we cannot
@@ -198,11 +263,17 @@ impl Pool {
             base_len: len,
             addr,
             len,
+            backing,
         };
-        if hint.huge {
+        if hint.huge && backing == Backing::AnonThp {
             pool.request_huge();
         }
         Ok(pool)
+    }
+
+    /// Which backing the kernel gave us, which is not necessarily the one that was asked for.
+    pub fn backing(&self) -> Backing {
+        self.backing
     }
 
     /// Ask the kernel to back this range with 2 MB pages. This is a request, not a purchase: the
@@ -251,8 +322,18 @@ impl Pool {
     /// How many bytes of this range the kernel has actually backed with 2 MB pages. Read from
     /// `/proc/self/smaps`, because every assumption about promotion made without asking has been
     /// wrong at least once here.
+    /// Bytes of this pool the kernel is backing with 2 MB pages, read from its own accounting.
+    ///
+    /// Two fields, because the two backings report in different places: transparent huge pages in
+    /// `AnonHugePages`, reserved ones in `Private_Hugetlb`. Reading only the first - which is what this
+    /// function did until 2026-12-01 - reports a hugetlb pool as having no huge pages at all. And note
+    /// that `Rss` reads `0 kB` for a fully resident hugetlb mapping on this kernel, so RSS is not a
+    /// substitute for either.
     pub fn huge_bytes_in_place(&self) -> u64 {
-        smaps_field(self.addr, "AnonHugePages:").unwrap_or(0)
+        let transparent = smaps_field(self.addr, "AnonHugePages:").unwrap_or(0);
+        let private = smaps_field(self.addr, "Private_Hugetlb:").unwrap_or(0);
+        let shared = smaps_field(self.addr, "Shared_Hugetlb:").unwrap_or(0);
+        transparent + private + shared
     }
 
     pub fn addr(&self) -> usize {
@@ -369,13 +450,13 @@ mod tests {
         let at = first.addr();
         let again = Pool::map(
             2 * HUGE,
-            MapHint { at: Some(at), force: false, huge: false },
+            MapHint { at: Some(at), force: false, huge: false, hugetlb: false },
         );
         let err = again.expect_err("a fixed mapping over a live one must be refused");
         assert_eq!(err.raw_os_error(), Some(libc::EEXIST), "{err}");
         // The same request with force takes the range, which is what the title's own addresses
         // will need once something else has been placed there first.
-        let forced = Pool::map(2 * HUGE, MapHint { at: Some(at), force: true, huge: false })
+        let forced = Pool::map(2 * HUGE, MapHint { at: Some(at), force: true, huge: false, hugetlb: false })
             .expect("forced map");
         assert_eq!(forced.addr(), at);
     }
@@ -384,7 +465,7 @@ mod tests {
     fn unaligned_requests_are_refused_rather_than_rounded() {
         let err = Pool::map(
             HUGE,
-            MapHint { at: Some(HUGE + 4096), force: true, huge: false },
+            MapHint { at: Some(HUGE + 4096), force: true, huge: false, hugetlb: false },
         )
         .expect_err("a title address that is not 2 MB aligned is a bug, not a rounding");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -430,5 +511,56 @@ mod tests {
         assert!(!place(Locality::Scattered, false).pool);
         // Coherent and card-only stays in VRAM too: the pool is 2.4x there and buys nothing.
         assert!(!place(Locality::Coherent, false).pool);
+    }
+
+    /// The point of `hugetlb` is not that it works when the operator reserved pages - it does - but that
+    /// the pool knows which of the two it is holding, because the write-protect watch behaves differently
+    /// in each: one keeps its 2 MB pages, the other loses them.
+    #[test]
+    fn a_reserved_page_request_records_the_backing_actually_gotten() {
+        let mut pool = Pool::map(4 * HUGE, MapHint { hugetlb: true, ..Default::default() })
+            .expect("a pool is obtainable either way");
+        assert_eq!(
+            pool.backing(),
+            if hugetlb_reserved() { Backing::Hugetlb } else { Backing::AnonThp },
+            "the pool reports the mapping the kernel gave, not the one that was asked for"
+        );
+        // And either way it is memory we can use, which is why the fallback prints a warning instead of
+        // returning an error: a box whose operator never ran the reservation is still a box we run on.
+        pool.window(0, 8).expect("window").copy_from_slice(&0xabcd_ef01_2345_6789u64.to_ne_bytes());
+        let back = pool.window(0, 8).expect("window again");
+        assert_eq!(u64::from_ne_bytes(back.try_into().unwrap()), 0xabcd_ef01_2345_6789);
+        assert_eq!(pool.backing().label(), if pool.backing() == Backing::Hugetlb { "hugetlb" } else { "anon+THP" });
+    }
+
+    /// The default must stay `AnonThp`: a layer that quietly consumed the machine's reserved huge pages
+    /// without being asked would starve anything else that needs them, and the reservation is not ours.
+    #[test]
+    fn the_default_hint_does_not_take_reserved_huge_pages() {
+        let pool = Pool::map(2 * HUGE, MapHint::default()).expect("map");
+        assert_eq!(pool.backing(), Backing::AnonThp, "the default asks for nothing it has not been given");
+    }
+
+    /// The measurement from `docs/uma.md` that decided the design: a hugetlb pool, resident, counted.
+    /// Run with `sudo sysctl -w vm.nr_hugepages=64` to exercise it; skipped, loudly, without one.
+    #[test]
+    fn reserved_pages_are_counted_as_huge_pages_by_the_kernel() {
+        if !hugetlb_reserved() {
+            eprintln!("skipping: vm.nr_hugepages is 0, so there is no reserved pool to map from");
+            return;
+        }
+        let mut pool = Pool::map(4 * HUGE, MapHint { hugetlb: true, ..Default::default() }).expect("map");
+        assert_eq!(pool.backing(), Backing::Hugetlb);
+        assert_eq!(pool.huge_bytes_in_place(), 0, "untouched, nothing is resident yet");
+        // Touch two of the four pages. The kernel's count moves by exactly two huge pages - which is
+        // also the proof that `huge_bytes_in_place` reads `Private_Hugetlb` and not only the
+        // transparent-page field, where a hugetlb mapping always reads 0.
+        pool.window(0, 1).expect("first").copy_from_slice(&[1]);
+        pool.window(2 * HUGE, 1).expect("third").copy_from_slice(&[2]);
+        assert_eq!(
+            pool.huge_bytes_in_place(),
+            2 * HUGE as u64,
+            "the kernel counts exactly the huge pages we touched"
+        );
     }
 }

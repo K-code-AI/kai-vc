@@ -860,9 +860,16 @@ Three costs, so nobody adopts this without them:
 - **`Rss` reads `0 kB` for a fully resident hugetlb mapping** on this kernel — the accounting lives in
   `Private_Hugetlb`. Anything monitoring the pool by RSS would believe it empty. (Discovered here because the
   first version of this experiment read the wrong field name and reported nothing at all.)
-- **`Pool::huge_bytes_in_place()` reads `AnonHugePages`**, which is transparent-huge-page territory, so it has
-  to learn the hugetlb field when — not if — the pool grows a `MAP_HUGETLB` mapping path. Noted and unwired,
-  because the mapping decision belongs with that change and not with this measurement.
+  `Pool::huge_bytes_in_place()` now sums `AnonHugePages`, `Private_Hugetlb` and `Shared_Hugetlb`, and
+  `reserved_pages_are_counted_as_huge_pages_by_the_kernel` pins it: with a reservation, touching two of four
+  huge pages moves the kernel's count by exactly `2 * HUGE`, which the old `AnonHugePages`-only reading reported
+  as zero.
+- The reservation is not ours to grant, so the pool asks rather than assumes: `MapHint::hugetlb` maps with
+  `MAP_HUGETLB`, and when the kernel refuses — no reservation, or too fragmented — the pool says so on stderr
+  once and maps anonymous memory instead, recording the difference in `Pool::backing()` as `Backing::Hugetlb` or
+  `Backing::AnonThp`. Refusing to start would make the layer unusable on a box nobody finished installing;
+  starting quietly on 4 KB pages would make it slow where nobody was looking. The label is reported because
+  residency and the watch need to know which world they are in, not which one was wished for.
 
 ## Limits, stated honestly
 

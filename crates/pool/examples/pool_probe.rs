@@ -31,7 +31,7 @@ fn main() {
     println!("2 MB pages are {} bytes", HUGE);
     let mut pool = Pool::map(
         8 * HUGE,
-        MapHint { at: None, force: false, huge: false },
+        MapHint { at: None, force: false, huge: false, hugetlb: false },
     )
     .expect("map");
     dump("freshly mapped", pool.addr(), pool.len());
